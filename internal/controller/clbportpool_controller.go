@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	networkingv1alpha1 "github.com/tkestack/tke-extend-network-controller/api/v1alpha1"
@@ -83,7 +84,7 @@ func (r *CLBPortPoolReconciler) cleanup(ctx context.Context, pool *networkingv1a
 
 		// 对于已有 CLB，清理其上由该端口池创建的监听器
 		if !autoCreated {
-			if err := r.cleanupExistedLBListeners(ctx, region, lbId, pool.Name); err != nil {
+			if err := r.cleanupExistedLBListeners(ctx, region, lbId, pool); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -102,8 +103,52 @@ func (r *CLBPortPoolReconciler) cleanup(ctx context.Context, pool *networkingv1a
 	return
 }
 
-// 清理已有 CLB 上由该端口池创建的监听器
-func (r *CLBPortPoolReconciler) cleanupExistedLBListeners(ctx context.Context, region, lbId, poolName string) error {
+const defaultPortPoolEndPort = 65535
+
+// poolPortRange 返回端口池声明的端口范围（闭区间）。未配置 EndPort 时按动态分配
+// 语义使用上界 65535，不从 ListenerQuota 推算端口上界。
+func poolPortRange(pool *networkingv1alpha1.CLBPortPool) (start, end uint16) {
+	start = pool.Spec.StartPort
+	end = defaultPortPoolEndPort
+	if pool.Spec.EndPort != nil {
+		end = *pool.Spec.EndPort
+	}
+	return
+}
+
+// listenerPortRange 返回监听器端口段的起止（闭区间）。单端口监听器的 EndPort==0 按 Port 归一。
+func listenerPortRange(lis *clb.Listener) (start, end uint16) {
+	start = uint16(lis.Port)
+	end = start
+	if lis.EndPort > 0 {
+		end = uint16(lis.EndPort)
+	}
+	return
+}
+
+// listenersToCleanup 按「名称 + 完整端口范围」挑出需要删除的监听器：
+// 仅名称为 TkeListenerName 且端口段完整包含于池范围 [start,end] 的监听器会被删除；
+// 名称相同但端口段与池范围相交却不完整包含（跨界段）的监听器单独返回，保留并打
+// 事件/日志，跨界规则待方案评审确认后再实施。范围外的监听器（含其它池）一律保留。
+func listenersToCleanup(listeners []*clb.Listener, start, end uint16) (toDelete, crossBoundary []*clb.Listener) {
+	for _, lis := range listeners {
+		if lis.ListenerName != clb.TkeListenerName {
+			continue
+		}
+		lisStart, lisEnd := listenerPortRange(lis)
+		switch {
+		case lisStart >= start && lisEnd <= end:
+			toDelete = append(toDelete, lis)
+		case lisEnd >= start && lisStart <= end:
+			crossBoundary = append(crossBoundary, lis)
+		}
+	}
+	return
+}
+
+// 清理已有 CLB 上由该端口池创建的监听器：仅删除名称为 TKE-LISTENER 且端口段完整
+// 包含于池声明端口范围的监听器，不误删池外、其它池或范围内其它名称的监听器。
+func (r *CLBPortPoolReconciler) cleanupExistedLBListeners(ctx context.Context, region, lbId string, pool *networkingv1alpha1.CLBPortPool) error {
 	// 获取 CLB 上所有监听器
 	listeners, err := clb.GetAllListeners(ctx, region, lbId)
 	if err != nil {
@@ -114,17 +159,24 @@ func (r *CLBPortPoolReconciler) cleanupExistedLBListeners(ctx context.Context, r
 		return errors.WithStack(err)
 	}
 
-	// 遍历监听器，删除由 TKE 创建的监听器（名称为 TKE-LISTENER）
-	// 这些监听器由该端口池的 CLBPodBinding 创建
-	errs := []error{}
-	for _, listener := range listeners {
-		// 只删除 TKE 创建的监听器
-		if listener.ListenerName != clb.TkeListenerName {
-			continue
-		}
+	start, end := poolPortRange(pool)
+	toDelete, crossBoundary := listenersToCleanup(listeners, start, end)
 
-		// 删除监听器
-		if err := clb.DeleteListener(ctx, region, lbId, listener.ListenerId); err != nil {
+	// 跨界端口段规则待方案评审确认，本轮保留监听器并记录可定位的事件/日志。
+	for _, lis := range crossBoundary {
+		lisStart, lisEnd := listenerPortRange(lis)
+		msg := fmt.Sprintf(
+			"keep TKE-LISTENER %s [%d,%d] crossing port pool %q range [%d,%d] on clb %s/%s; rule pending review",
+			lis.ListenerId, lisStart, lisEnd, pool.Name, start, end, region, lbId,
+		)
+		r.Recorder.Event(pool, corev1.EventTypeWarning, "ListenerRangeCrossBoundary", msg)
+		log.FromContext(ctx).Info(msg)
+	}
+
+	// 删除名称和端口范围同时匹配的监听器
+	errs := []error{}
+	for _, lis := range toDelete {
+		if err := clb.DeleteListener(ctx, region, lbId, lis.ListenerId); err != nil {
 			// 如果监听器不存在，忽略
 			errCause := errors.Cause(err)
 			if errCause == clb.ErrListenerNotFound {

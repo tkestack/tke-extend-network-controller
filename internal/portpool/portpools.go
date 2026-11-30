@@ -10,6 +10,7 @@ import (
 
 	"github.com/pkg/errors"
 	"github.com/tkestack/tke-extend-network-controller/internal/constant"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -123,6 +124,29 @@ func portsToAllocate(port, endPort uint16, protocol string) (ports []ProtocolPor
 	return
 }
 
+// checkPortPoolAllocatable 根据查询端口池 CR 的结果判断是否允许继续分配端口。
+// 必须先处理 err 再读取 Status：查询失败时 cpp 可能为 nil，直接读 Status 会 panic，
+// 或把查询错误误判为「池不可分配」。NotFound 转成带池名的 ErrPoolNotFound；
+// 删除标记 / Deleting 优先于 Active 检查；其余非 Active 状态仍按不可分配处理。
+func checkPortPoolAllocatable(cpp *networkingv1alpha1.CLBPortPool, err error, poolName string) error {
+	if err != nil {
+		if apierrors.IsNotFound(errors.Cause(err)) {
+			return &ErrPoolNotFound{Pool: poolName}
+		}
+		return errors.WithStack(err)
+	}
+	if cpp == nil {
+		return &ErrPoolNotFound{Pool: poolName}
+	}
+	if !cpp.DeletionTimestamp.IsZero() || cpp.Status.State == networkingv1alpha1.CLBPortPoolStateDeleting {
+		return ErrPortPoolNotAllocatable
+	}
+	if cpp.Status.State != networkingv1alpha1.CLBPortPoolStateActive {
+		return ErrPortPoolNotAllocatable
+	}
+	return nil
+}
+
 // 从一个或多个端口池中分配一个指定协议的端口，分配成功返回端口号，失败返回错误
 func (pp PortPools) AllocatePort(ctx context.Context, protocol string, useSamePortAcrossPools bool) (ports PortAllocations, err error) {
 	startPort := uint16(0)
@@ -130,12 +154,10 @@ func (pp PortPools) AllocatePort(ctx context.Context, protocol string, useSamePo
 	segmentLength := uint16(0)
 	quota := uint16(0)
 	for _, portPool := range pp {
-		cpp, err := kube.GetCLBPortPool(ctx, portPool.Name)
-		if cpp.Status.State != networkingv1alpha1.CLBPortPoolStateActive {
-			return nil, ErrPortPoolNotAllocatable
-		}
-		if err != nil {
-			return nil, errors.WithStack(err)
+		cpp, getErr := kube.GetCLBPortPool(ctx, portPool.Name)
+		// 先判断查询错误，再读取 cpp.Status，避免读到空对象或把查询错误当成池不可分配。
+		if err := checkPortPoolAllocatable(cpp, getErr, portPool.Name); err != nil {
+			return nil, err
 		}
 		if cpp.Spec.StartPort > startPort {
 			startPort = cpp.Spec.StartPort

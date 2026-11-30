@@ -150,6 +150,11 @@ type PortPool struct {
 }
 
 func (pp *PortPool) IsPrecreateListenerEnabled() bool {
+	// 池被删除后分配器不再持有实例，调用方应先停止正常对账；这里再做一道兜底，
+	// 避免任何遗漏路径因解引用 nil 池指针导致控制器 panic。
+	if pp == nil {
+		return false
+	}
 	return pp.maxPort != nil
 }
 

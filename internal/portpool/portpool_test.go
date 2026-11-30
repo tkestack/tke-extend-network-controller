@@ -5,6 +5,23 @@ import (
 	"testing"
 )
 
+// 池被删除后分配器不再持有实例；IsPrecreateListenerEnabled 被任何遗漏路径以 nil
+// 调用时不得 panic（主修复在绑定对账入口停止正常协调，这里做兜底）。
+func TestIsPrecreateListenerEnabledNilSafe(t *testing.T) {
+	var pp *PortPool
+	if pp.IsPrecreateListenerEnabled() {
+		t.Fatal("nil pool should report precreate disabled")
+	}
+	pp = &PortPool{Name: "test-pool"}
+	if pp.IsPrecreateListenerEnabled() {
+		t.Fatal("pool without maxPort should report precreate disabled")
+	}
+	pp.maxPort = &MaxPort{Tcp: 10}
+	if !pp.IsPrecreateListenerEnabled() {
+		t.Fatal("pool with maxPort should report precreate enabled")
+	}
+}
+
 func TestRequestScaleUp(t *testing.T) {
 	t.Run("首次请求成功", func(t *testing.T) {
 		pp := &PortPool{Name: "test-pool"}
