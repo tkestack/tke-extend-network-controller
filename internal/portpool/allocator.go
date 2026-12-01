@@ -34,6 +34,21 @@ func (pa *PortAllocator) GetPool(name string) *PortPool {
 	return nil
 }
 
+// AcquirePool 获取端口池并持有一个操作许可，防止删池在写操作进行期间并发清理监听器。
+// 池不存在或已停用时返回 nil, nil；否则调用方必须调用返回的 release 释放许可。
+func (pa *PortAllocator) AcquirePool(name string) (*PortPool, func()) {
+	pa.mu.RLock()
+	pool, exists := pa.pools[name]
+	pa.mu.RUnlock()
+	if !exists || pool == nil {
+		return nil, nil
+	}
+	if !pool.BeginOperation() {
+		return nil, nil
+	}
+	return pool, pool.EndOperation
+}
+
 // RequestScaleUp 请求指定端口池扩容，返回 true 表示本次请求设标记成功
 func (pa *PortAllocator) RequestScaleUp(name string) bool {
 	pa.mu.RLock()
@@ -154,11 +169,18 @@ func (pa *PortAllocator) EnsurePool(pool *networkingv1alpha1.CLBPortPool) (added
 	return
 }
 
-// RemovePool 移除端口池
+// RemovePool 移除端口池并等待该池上已取得许可的在途操作结束后返回。
+// 等待期间不持有分配器全局锁，避免阻塞其他端口池。
 func (pa *PortAllocator) RemovePool(name string) {
 	pa.mu.Lock()
-	defer pa.mu.Unlock()
-	delete(pa.pools, name)
+	pool, exists := pa.pools[name]
+	if exists {
+		delete(pa.pools, name)
+	}
+	pa.mu.Unlock()
+	if exists && pool != nil {
+		pool.Deactivate()
+	}
 }
 
 func (pa *PortAllocator) getPortPools(pools []string) (PortPools, error) {

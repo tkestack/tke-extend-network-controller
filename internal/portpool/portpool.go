@@ -147,6 +147,40 @@ type PortPool struct {
 	mu                   sync.Mutex
 	cache                map[LBKey]map[ProtocolPort]struct{}
 	lbList               []LBKey
+	opMu                 sync.RWMutex // 保护池停用与在途绑定写操作的排空，与保护端口缓存的 mu 分离
+	deactivated          bool         // 池已停用（删除中/已移出分配器），拒绝新的绑定写操作
+}
+
+// BeginOperation 申请该池的操作许可（持读锁）。若池为 nil 或已停用返回 false。
+// 返回 true 时调用方必须在所有出口调用 EndOperation 释放许可。
+func (pp *PortPool) BeginOperation() bool {
+	if pp == nil {
+		return false
+	}
+	pp.opMu.RLock()
+	if pp.deactivated {
+		pp.opMu.RUnlock()
+		return false
+	}
+	return true
+}
+
+// EndOperation 释放 BeginOperation 获取的操作许可。
+func (pp *PortPool) EndOperation() {
+	if pp == nil {
+		return
+	}
+	pp.opMu.RUnlock()
+}
+
+// Deactivate 停用端口池并等待所有已取得许可的在途操作结束。
+func (pp *PortPool) Deactivate() {
+	if pp == nil {
+		return
+	}
+	pp.opMu.Lock()
+	pp.deactivated = true
+	pp.opMu.Unlock()
 }
 
 func (pp *PortPool) IsPrecreateListenerEnabled() bool {

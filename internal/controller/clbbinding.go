@@ -112,9 +112,17 @@ func (r *CLBBindingReconciler[T]) sync(ctx context.Context, bd T) (result ctrl.R
 					return result, nil
 				}
 				return result, errors.WithStack(err)
-			} else { // 端口池存在，但还没更新到分配器缓存，忽略，等待端口池就绪后会自动触发重新对账
+			} else {
+				// 端口池 CR 仍在，但正在删除或尚不可分配：转成 PortPoolNotAllocatable，避免高频重试
+				if !pp.DeletionTimestamp.IsZero() || pp.Status.State != networkingv1alpha1.CLBPortPoolStateActive {
+					if err := r.ensureState(ctx, bd, networkingv1alpha1.CLBBindingStatePortPoolNotAllocatable); err != nil {
+						return result, errors.WithStack(err)
+					}
+					return result, nil
+				}
+				// 端口池存在且 Active，但还没更新到分配器缓存，等待端口池就绪后重试
 				log.FromContext(ctx).Info("pool found but not exist in pool allocator yet, will retry", "pool", poolName)
-				result.RequeueAfter = 20 * time.Microsecond
+				result.RequeueAfter = time.Second
 				return result, nil
 			}
 		}
@@ -200,11 +208,11 @@ func (r *CLBBindingReconciler[T]) checkPortPoolReady(ctx context.Context, poolNa
 	if !cpp.DeletionTimestamp.IsZero() || cpp.Status.State == networkingv1alpha1.CLBPortPoolStateDeleting {
 		return portpool.ErrPortPoolNotAllocatable
 	}
-	if portpool.Allocator.GetPool(poolName) == nil {
-		return ErrPortPoolAllocatorNotReady
-	}
 	if cpp.Status.State != networkingv1alpha1.CLBPortPoolStateActive {
 		return portpool.ErrPortPoolNotAllocatable
+	}
+	if portpool.Allocator.GetPool(poolName) == nil {
+		return ErrPortPoolAllocatorNotReady
 	}
 	return nil
 }
@@ -367,23 +375,29 @@ func (r *CLBBindingReconciler[T]) recordPortBindingRemoved(bd clbbinding.CLBBind
 	)
 }
 
-// 对账单个监听器
+// poolUnavailableError 在分配器无法取得有效池许可时区分具体生命周期原因。
+func (r *CLBBindingReconciler[T]) poolUnavailableError(ctx context.Context, poolName string) error {
+	if err := r.checkPortPoolReady(ctx, poolName); err != nil {
+		return errors.WithStack(err)
+	}
+	// CR 有效且 Active，但缓存尚未就绪或刚刚移出（并发删池窗口）：等待重试。
+	return errors.WithStack(ErrPortPoolAllocatorNotReady)
+}
+
+// 对账单个监听器（自行申请并释放该池的操作许可）
 func (r *CLBBindingReconciler[T]) ensureListener(ctx context.Context, bd clbbinding.CLBBinding, binding *networkingv1alpha1.PortBindingStatus) (*networkingv1alpha1.PortBindingStatus, error) {
+	pool, release := portpool.Allocator.AcquirePool(binding.Pool)
+	if pool == nil {
+		return binding, r.poolUnavailableError(ctx, binding.Pool)
+	}
+	defer release()
+	return r.ensureListenerWithPool(ctx, bd, binding, pool)
+}
+
+// ensureListenerWithPool 在已持有有效端口池操作许可的前提下对账单个监听器。
+func (r *CLBBindingReconciler[T]) ensureListenerWithPool(ctx context.Context, bd clbbinding.CLBBinding, binding *networkingv1alpha1.PortBindingStatus, pool *portpool.PortPool) (*networkingv1alpha1.PortBindingStatus, error) {
 	log := log.FromContext(ctx, "binding", binding)
 	log.V(5).Info("ensureListener")
-
-	// 池已从分配器移除（删除 / 删除中 / 初始化延迟）：不能再把「池缺失」当成
-	// 「LB 被移除」清理，也不能解引用 nil 池指针（会 panic），更不能重建/收养
-	// 监听器或丢失 ListenerId。保留原 binding 并返回可识别错误，由 sync 区分
-	// 原因并停止正常对账。
-	pool := portpool.Allocator.GetPool(binding.Pool)
-	if pool == nil {
-		if err := r.checkPortPoolReady(ctx, binding.Pool); err != nil {
-			return binding, errors.WithStack(err)
-		}
-		// CR 有效且 Active，但缓存刚刚消失（并发删池窗口）：按初始化延迟等待重试。
-		return binding, errors.WithStack(ErrPortPoolAllocatorNotReady)
-	}
 
 	// 池有效：仅在确认 LB 已被移除、且尚未绑定成功时，移除该端口绑定并清理监听器，
 	// 等待重新分配端口（配错 lb 导致一直无法绑定成功，更正后可重新分配）。
@@ -563,8 +577,16 @@ func (r *CLBBindingReconciler[T]) ensureBackendBindings(ctx context.Context, bd 
 	result := make(chan Result)
 	for i := range status.PortBindings { // 遍历所有 binding
 		go func(binding *networkingv1alpha1.PortBindingStatus) {
+			// 在整个监听器对账与后端绑定期间持有该池的操作许可，确保并发删池等待本次写操作结束
+			// 后再执行池级监听器清理，防止删池完成后残留新建监听器。
+			pool, release := portpool.Allocator.AcquirePool(binding.Pool)
+			if pool == nil {
+				result <- Result{Binding: binding, Err: r.poolUnavailableError(ctx, binding.Pool)}
+				return
+			}
+			defer release()
 			// 确保 listener 创建并符合预期
-			binding, err := r.ensureListener(ctx, bd, binding)
+			binding, err := r.ensureListenerWithPool(ctx, bd, binding, pool)
 			// 如果 listener 无误、当前 binding 不需要被清理、且 rs 有 IP，那么确保 listener 要绑定到 rs
 			if needBind && err == nil && binding != nil {
 				err = r.ensurePortBound(ctx, bd, backend, binding)
@@ -1119,18 +1141,19 @@ func (r *CLBBindingReconciler[T]) cleanup(ctx context.Context, bd T) (result ctr
 	}
 	ch := make(chan error)
 	controllerutil.ContainsFinalizer(bd.GetObject(), constant.Finalizer)
-	for _, binding := range status.PortBindings {
+	for i := range status.PortBindings {
 		go func(binding *networkingv1alpha1.PortBindingStatus) {
-			isListenerPrecreated := false
-			if pool := portpool.Allocator.GetPool(binding.Pool); pool != nil && pool.IsPrecreateListenerEnabled() {
-				isListenerPrecreated = true
-			}
-			if err := r.cleanupPortBinding(ctx, binding, log, isListenerPrecreated); err != nil {
+			isListenerPrecreated, modeKnown, err := r.resolvePrecreateModeForCleanup(ctx, binding.Pool)
+			if err != nil {
 				ch <- err
-			} else {
-				ch <- nil
+				return
 			}
-		}(&binding)
+			if !modeKnown {
+				ch <- r.cleanupPortBindingWithoutPool(ctx, bd, binding, log)
+				return
+			}
+			ch <- r.cleanupPortBinding(ctx, binding, log, isListenerPrecreated)
+		}(status.PortBindings[i].DeepCopy())
 	}
 	for range status.PortBindings {
 		e := <-ch
@@ -1172,6 +1195,61 @@ func (r *CLBBindingReconciler[T]) cleanup(ctx context.Context, bd T) (result ctr
 	// 新的同名后端已经创建，通知对应 Controller 重新对账，以便让新的 CLBBinding 创建出来
 	backend.TriggerReconcile()
 	return result, nil
+}
+
+// resolvePrecreateModeForCleanup 在显式解绑/删除 CLBBinding 时确认池的预创建模式：
+// 优先读分配器缓存；池已移出缓存（删除中/未就绪）时回查 CLBPortPool CR；
+// 仅当 CR 明确 NotFound 时返回 modeKnown=false，绝不将缺失元数据静默猜成动态模式。
+func (r *CLBBindingReconciler[T]) resolvePrecreateModeForCleanup(ctx context.Context, poolName string) (precreate bool, modeKnown bool, err error) {
+	if pool := portpool.Allocator.GetPool(poolName); pool != nil {
+		return pool.IsPrecreateListenerEnabled(), true, nil
+	}
+	cpp := &networkingv1alpha1.CLBPortPool{}
+	if err := r.Client.Get(ctx, client.ObjectKey{Name: poolName}, cpp); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, false, nil
+		}
+		return false, false, errors.WithStack(err)
+	}
+	precreate = cpp.Spec.ListenerPrecreate != nil && cpp.Spec.ListenerPrecreate.Enabled
+	return precreate, true, nil
+}
+
+// cleanupPortBindingWithoutPool 在端口池 CR 与分配器元数据均缺失时的安全清理路径：
+// 禁止猜测动态模式、禁止按端口回查删除可能已被复用的监听器；
+// 仅按原 ListenerId 核实资源是否已被池级清理：已不存在则放行，仍存在或无 ListenerId/查询失败则
+// 保留记录与 finalizer 并返回可诊断错误与事件。
+func (r *CLBBindingReconciler[T]) cleanupPortBindingWithoutPool(ctx context.Context, bd clbbinding.CLBBinding, binding *networkingv1alpha1.PortBindingStatus, log logr.Logger) error {
+	if binding.ListenerId == "" {
+		msg := fmt.Sprintf(
+			"port pool %q not found and binding has no listenerId (clb %s/%s port %d/%s); refuse to delete by port without pool metadata",
+			binding.Pool, binding.Region, binding.LoadbalancerId, binding.LoadbalancerPort, binding.Protocol,
+		)
+		r.Recorder.Event(bd.GetObject(), corev1.EventTypeWarning, "PoolMetadataMissing", msg)
+		log.Info(msg)
+		return errors.New(msg)
+	}
+	lis, err := clb.GetListenerById(ctx, binding.Region, binding.LoadbalancerId, binding.ListenerId)
+	if err != nil {
+		if clb.IsLoadBalancerNotExistsError(err) || clb.IsListenerNotFound(err) {
+			log.Info("listener or lb already gone when cleaning up binding without pool metadata",
+				"pool", binding.Pool, "lbId", binding.LoadbalancerId, "listenerId", binding.ListenerId)
+			return nil
+		}
+		return errors.WithStack(err)
+	}
+	if lis == nil {
+		log.Info("listener already removed when cleaning up binding without pool metadata",
+			"pool", binding.Pool, "lbId", binding.LoadbalancerId, "listenerId", binding.ListenerId)
+		return nil
+	}
+	msg := fmt.Sprintf(
+		"port pool %q not found while listener %s still exists on clb %s/%s (port %d/%s); cannot confirm listenerPrecreate mode, keep binding and finalizer for manual cleanup",
+		binding.Pool, binding.ListenerId, binding.Region, binding.LoadbalancerId, binding.LoadbalancerPort, binding.Protocol,
+	)
+	r.Recorder.Event(bd.GetObject(), corev1.EventTypeWarning, "PoolMetadataMissing", msg)
+	log.Info(msg)
+	return errors.New(msg)
 }
 
 // 解绑：

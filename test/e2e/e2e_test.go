@@ -139,8 +139,8 @@ func parseCLBTags(raw string) []networkingv1alpha1.TagInfo {
 			continue
 		}
 		key, value, ok := strings.Cut(pair, "=")
-		if !ok || strings.TrimSpace(key) == "" {
-			panic(fmt.Sprintf("E2E_CLB_TAGS 每项需为 key=value 且键非空，非法项: %q", pair))
+		if !ok || strings.TrimSpace(key) == "" || strings.TrimSpace(value) == "" {
+			panic(fmt.Sprintf("E2E_CLB_TAGS 每项需为 key=value 且键值均非空，非法项: %q", pair))
 		}
 		tags = append(tags, networkingv1alpha1.TagInfo{
 			TagKey:   strings.TrimSpace(key),

@@ -1,10 +1,17 @@
 package controller
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	networkingv1alpha1 "github.com/tkestack/tke-extend-network-controller/api/v1alpha1"
@@ -243,5 +250,92 @@ func TestShouldNotifyOnPoolDeletion(t *testing.T) {
 				t.Fatalf("want %v, got %v", tt.want, got)
 			}
 		})
+	}
+}
+
+// TestCleanupExistedLBListenersWithFakeCLB 通过本地 fake HTTP Transport 端到端验证
+// cleanupExistedLBListeners：精确断言 DeleteListener 调用集合、跨界 Warning 事件发出、
+// 以及本地监听器缓存的同步清理。
+func TestCleanupExistedLBListenersWithFakeCLB(t *testing.T) {
+	const region = "ap-test-cleanup-existed"
+	const lbId = "lb-shared-existed"
+
+	lbKey := clb.LBKey{Region: region, LbId: lbId}
+	clb.DeleteListenerCache(lbKey)
+	t.Cleanup(func() { clb.DeleteListenerCache(lbKey) })
+
+	// 预置本地监听器缓存，验证删除后缓存同步清理
+	lisCache := clb.GetListenerCache(lbKey)
+	lisCache.Set(&clb.Listener{ListenerId: "a-in", Port: 30005, Protocol: "TCP", ListenerName: clb.TkeListenerName})
+	lisCache.Set(&clb.Listener{ListenerId: "b-out", Port: 40005, Protocol: "TCP", ListenerName: clb.TkeListenerName})
+
+	var mu sync.Mutex
+	var deletedIDs []string
+	installTestCLBTransport(t, region, func(req *http.Request) (*http.Response, error) {
+		action := req.Header.Get("X-TC-Action")
+		raw, _ := io.ReadAll(req.Body)
+		switch action {
+		case "DescribeListeners":
+			return testJSONHTTPResponse(`{"Response":{"TotalCount":5,"Listeners":[` +
+				`{"ListenerId":"a-in","Port":30005,"EndPort":0,"Protocol":"TCP","ListenerName":"TKE-LISTENER"},` +
+				`{"ListenerId":"a-seg","Port":30000,"EndPort":30010,"Protocol":"TCP","ListenerName":"TKE-LISTENER"},` +
+				`{"ListenerId":"cross-seg","Port":30008,"EndPort":30015,"Protocol":"TCP","ListenerName":"TKE-LISTENER"},` +
+				`{"ListenerId":"manual-in","Port":30003,"EndPort":0,"Protocol":"TCP","ListenerName":"MANUAL"},` +
+				`{"ListenerId":"b-out","Port":40005,"EndPort":0,"Protocol":"TCP","ListenerName":"TKE-LISTENER"}` +
+				`],"RequestId":"req-desc"}}`), nil
+		case "DeleteListener":
+			var payload struct {
+				ListenerId string `json:"ListenerId"`
+			}
+			_ = json.Unmarshal(raw, &payload)
+			mu.Lock()
+			deletedIDs = append(deletedIDs, payload.ListenerId)
+			mu.Unlock()
+			return testJSONHTTPResponse(`{"Response":{"RequestId":"req-del"}}`), nil
+		case "DescribeTaskStatus":
+			return testJSONHTTPResponse(`{"Response":{"Status":0,"RequestId":"req-task"}}`), nil
+		default:
+			return testJSONHTTPResponse(`{"Response":{"RequestId":"req-other"}}`), nil
+		}
+	})
+
+	pool := &networkingv1alpha1.CLBPortPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-a"},
+		Spec: networkingv1alpha1.CLBPortPoolSpec{
+			Region:    util.GetPtr(region),
+			StartPort: 30000,
+			EndPort:   util.GetPtr(uint16(30010)),
+		},
+	}
+	rec := record.NewFakeRecorder(16)
+	r := &CLBPortPoolReconciler{Recorder: rec}
+
+	if err := r.cleanupExistedLBListeners(context.Background(), region, lbId, pool); err != nil {
+		t.Fatalf("cleanupExistedLBListeners failed: %v", err)
+	}
+
+	mu.Lock()
+	gotDeleted := append([]string(nil), deletedIDs...)
+	mu.Unlock()
+	if !sameIDSet(gotDeleted, []string{"a-in", "a-seg"}) {
+		t.Fatalf("want deleted [a-in a-seg], got %v", gotDeleted)
+	}
+
+	// 验证跨界段发出 Warning 事件
+	select {
+	case ev := <-rec.Events:
+		if !strings.Contains(ev, "ListenerRangeCrossBoundary") || !strings.Contains(ev, "cross-seg") {
+			t.Fatalf("unexpected cross-boundary event: %q", ev)
+		}
+	default:
+		t.Fatal("expected ListenerRangeCrossBoundary event for cross-seg, got none")
+	}
+
+	// 验证已删监听器的本地缓存已清理，池外监听器的本地缓存仍保留
+	if got, err := clb.GetListener(context.Background(), lbId, region, 30005, "TCP", true); err != nil || got != nil {
+		t.Fatalf("deleted listener cache should be removed, got=%+v err=%v", got, err)
+	}
+	if got, err := clb.GetListener(context.Background(), lbId, region, 40005, "TCP", true); err != nil || got == nil || got.ListenerId != "b-out" {
+		t.Fatalf("pool-b listener cache should be preserved, got=%+v err=%v", got, err)
 	}
 }

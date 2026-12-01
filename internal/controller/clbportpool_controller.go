@@ -174,12 +174,14 @@ func (r *CLBPortPoolReconciler) cleanupExistedLBListeners(ctx context.Context, r
 	}
 
 	// 删除名称和端口范围同时匹配的监听器
+	lisCache := clb.GetListenerCache(clb.LBKey{Region: region, LbId: lbId})
 	errs := []error{}
 	for _, lis := range toDelete {
 		if err := clb.DeleteListener(ctx, region, lbId, lis.ListenerId); err != nil {
 			// 如果监听器不存在，忽略
 			errCause := errors.Cause(err)
 			if errCause == clb.ErrListenerNotFound {
+				lisCache.EnsureRemoved(ctx, uint16(lis.Port), lis.Protocol)
 				continue
 			}
 			// 如果 CLB 不存在，忽略
@@ -187,7 +189,9 @@ func (r *CLBPortPoolReconciler) cleanupExistedLBListeners(ctx context.Context, r
 				continue
 			}
 			errs = append(errs, errors.WithStack(err))
+			continue
 		}
+		lisCache.EnsureRemoved(ctx, uint16(lis.Port), lis.Protocol)
 	}
 
 	if len(errs) > 0 {
