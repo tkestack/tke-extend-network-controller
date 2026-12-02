@@ -55,6 +55,7 @@ var (
 	existedLBID        = os.Getenv("E2E_EXISTED_LB_ID")
 	lbRegion           = os.Getenv("E2E_LB_REGION")
 	vpcID              = os.Getenv("E2E_VPC_ID")
+	clbTags            = parseCLBTags(os.Getenv("E2E_CLB_TAGS"))
 	skipExistedLBTests = os.Getenv("E2E_SKIP_EXISTED_LB_TESTS") == "true"
 	testImage          = os.Getenv("E2E_TEST_IMAGE")
 )
@@ -127,6 +128,28 @@ func getImage() string {
 	return testImage
 }
 
+// parseCLBTags 把 E2E_CLB_TAGS（逗号分隔的 key=value）解析成创建 CLB 时携带的标签。
+// 账号 CAM 策略要求 clb:CreateLoadBalancer 携带特定标签时，通过该环境变量注入即可，
+// 无需把任何账号相关信息写进测试代码。未设置或为空时不附加标签。
+func parseCLBTags(raw string) []networkingv1alpha1.TagInfo {
+	var tags []networkingv1alpha1.TagInfo
+	for _, pair := range strings.Split(raw, ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		key, value, ok := strings.Cut(pair, "=")
+		if !ok || strings.TrimSpace(key) == "" || strings.TrimSpace(value) == "" {
+			panic(fmt.Sprintf("E2E_CLB_TAGS 每项需为 key=value 且键值均非空，非法项: %q", pair))
+		}
+		tags = append(tags, networkingv1alpha1.TagInfo{
+			TagKey:   strings.TrimSpace(key),
+			TagValue: strings.TrimSpace(value),
+		})
+	}
+	return tags
+}
+
 func autoCreateLBSpec(startPort uint16) networkingv1alpha1.CLBPortPoolSpec {
 	return networkingv1alpha1.CLBPortPoolSpec{
 		StartPort: startPort,
@@ -135,6 +158,7 @@ func autoCreateLBSpec(startPort uint16) networkingv1alpha1.CLBPortPoolSpec {
 			Enabled: true,
 			Parameters: &networkingv1alpha1.CreateLBParameters{
 				VpcId: ptr(vpcID),
+				Tags:  clbTags,
 			},
 		},
 	}
@@ -148,6 +172,7 @@ func ipv6AutoCreateLBSpec(startPort uint16) networkingv1alpha1.CLBPortPoolSpec {
 			Enabled: true,
 			Parameters: &networkingv1alpha1.CreateLBParameters{
 				AddressIPVersion: ptr("IPv6FullChain"),
+				Tags:             clbTags,
 			},
 		},
 	}

@@ -3,7 +3,78 @@ package portpool
 import (
 	"sync"
 	"testing"
+	"time"
+
+	networkingv1alpha1 "github.com/tkestack/tke-extend-network-controller/api/v1alpha1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+// 池被删除后分配器不再持有实例；IsPrecreateListenerEnabled 被任何遗漏路径以 nil
+// 调用时不得 panic（主修复在绑定对账入口停止正常协调，这里做兜底）。
+func TestIsPrecreateListenerEnabledNilSafe(t *testing.T) {
+	var pp *PortPool
+	if pp.IsPrecreateListenerEnabled() {
+		t.Fatal("nil pool should report precreate disabled")
+	}
+	pp = &PortPool{Name: "test-pool"}
+	if pp.IsPrecreateListenerEnabled() {
+		t.Fatal("pool without maxPort should report precreate disabled")
+	}
+	pp.maxPort = &MaxPort{Tcp: 10}
+	if !pp.IsPrecreateListenerEnabled() {
+		t.Fatal("pool with maxPort should report precreate enabled")
+	}
+}
+
+// TestPortAllocatorRemovePoolWaitsForInFlightOperation 验证 RemovePool 停用目标池并等待
+// 其上在途操作结束，等待期间不阻塞其他端口池的 AcquirePool。
+func TestPortAllocatorRemovePoolWaitsForInFlightOperation(t *testing.T) {
+	pa := NewPortAllocator()
+	pa.EnsurePool(&networkingv1alpha1.CLBPortPool{ObjectMeta: metav1.ObjectMeta{Name: "pool-a"}})
+	pa.EnsurePool(&networkingv1alpha1.CLBPortPool{ObjectMeta: metav1.ObjectMeta{Name: "pool-b"}})
+
+	poolA, releaseA := pa.AcquirePool("pool-a")
+	if poolA == nil || releaseA == nil {
+		t.Fatal("expected to acquire pool-a")
+	}
+
+	removed := make(chan struct{})
+	go func() {
+		defer close(removed)
+		pa.RemovePool("pool-a")
+	}()
+
+	// RemovePool 必须等待 pool-a 的在途操作释放
+	select {
+	case <-removed:
+		t.Fatal("RemovePool returned while pool-a still had an in-flight operation")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// 等待期间不得持有分配器全局锁，pool-b 应能正常获取与释放
+	poolB, releaseB := pa.AcquirePool("pool-b")
+	if poolB == nil || releaseB == nil {
+		t.Fatal("pool-b must remain usable while pool-a is draining")
+	}
+	releaseB()
+
+	// 释放 pool-a 的在途操作后，RemovePool 应立刻完成
+	releaseA()
+	select {
+	case <-removed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RemovePool did not finish after in-flight operation released")
+	}
+
+	// 停用后再次 AcquirePool 必须返回 nil，已停用实例不得重新接受操作
+	if p, rel := pa.AcquirePool("pool-a"); p != nil || rel != nil {
+		t.Fatalf("removed pool must not be acquirable, got %v", p)
+	}
+	if poolA.BeginOperation() {
+		poolA.EndOperation()
+		t.Fatal("deactivated pool instance must reject new operations")
+	}
+}
 
 func TestRequestScaleUp(t *testing.T) {
 	t.Run("首次请求成功", func(t *testing.T) {
