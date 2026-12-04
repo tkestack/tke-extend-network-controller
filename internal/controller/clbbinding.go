@@ -49,6 +49,55 @@ type portKey struct {
 	Pool     string
 }
 
+// bindingResyncInterval 是已 Bound 绑定的周期性校验间隔。
+// 监听器被误删、后端被改成其它 Pod、端口被重复分配等漂移状态不会产生
+// Kubernetes 事件，只能靠定期重新对账发现并纠正。
+const bindingResyncInterval = 10 * time.Minute
+
+// conflictCooldown 是端口因冲突让出后的冷却时间。让出方在这段时间内不会再
+// 选中同一端口，避免两个绑定反复抢占同一个监听器。
+const conflictCooldown = time.Minute
+
+var (
+	// ErrPortNotOwned 表示 binding status 中记录的端口已不属于本对象。
+	ErrPortNotOwned = errors.New("port is not owned by this binding")
+	// ErrOtherTargetBound 表示监听器上已有其它绑定注册的真实后端，本绑定应让出端口。
+	ErrOtherTargetBound = errors.New("listener is bound to another backend")
+)
+
+// bindingHolder 返回本绑定的分配持有者身份。使用 UID 区分同名对象的不同代。
+func bindingHolder(bd clbbinding.CLBBinding) portpool.Holder {
+	obj := bd.GetObject()
+	return portpool.Holder{
+		UID:       obj.GetUID(),
+		Kind:      bd.GetType(),
+		Namespace: obj.GetNamespace(),
+		Name:      obj.GetName(),
+	}
+}
+
+// verifyPortOwnership 确认 binding 记录中的端口当前仍由本对象持有。
+// 用于拦截「同名对象重建后旧记录残留」「对账冲突中的落败方」以及
+// 历史上重复分配遗留的错误绑定。
+func (r *CLBBindingReconciler[T]) verifyPortOwnership(bd clbbinding.CLBBinding, binding *networkingv1alpha1.PortBindingStatus) bool {
+	owner, held := portpool.Allocator.HolderOf(
+		binding.Pool,
+		portpool.NewLBKeyFromBinding(binding),
+		portpool.NewProtocolPortFromBinding(binding),
+	)
+	return held && owner.SameOwner(bindingHolder(bd))
+}
+
+// releaseOwnPort 在确认本对象是持有者时释放端口记录；不是持有者时什么也不做。
+func (r *CLBBindingReconciler[T]) releaseOwnPort(bd clbbinding.CLBBinding, binding *networkingv1alpha1.PortBindingStatus) {
+	portpool.Allocator.Release(
+		binding.Pool,
+		portpool.NewLBKeyFromBinding(binding),
+		portpool.NewProtocolPortFromBinding(binding),
+		bindingHolder(bd),
+	)
+}
+
 func (r *CLBBindingReconciler[T]) sync(ctx context.Context, bd T) (result ctrl.Result, err error) {
 	spec := bd.GetSpec()
 	if spec.Disabled != nil && *spec.Disabled {
@@ -151,6 +200,11 @@ func (r *CLBBindingReconciler[T]) sync(ctx context.Context, bd T) (result ctrl.R
 		// 其它错误
 		return result, errors.WithStack(err)
 	}
+	// 已 Bound 的绑定定期重新对账：监听器被误删、后端指向其它 Pod、端口归属
+	// 变化都不会产生集群事件，只能靠周期对账发现并纠正。
+	if bd.GetStatus().State == networkingv1alpha1.CLBBindingStateBound {
+		result.RequeueAfter = bindingResyncInterval
+	}
 	return result, nil
 }
 
@@ -211,6 +265,11 @@ func (r *CLBBindingReconciler[T]) checkPortPoolReady(ctx context.Context, poolNa
 	if cpp.Status.State != networkingv1alpha1.CLBPortPoolStateActive {
 		return portpool.ErrPortPoolNotAllocatable
 	}
+	// 分配表尚未按现有 CPB/CNB status 完成重建时，不能进入正常对账：
+	// 此时在空表上分配端口会与存量绑定重复。
+	if !portpool.Allocator.IsReady() {
+		return ErrPortPoolAllocatorNotReady
+	}
 	if portpool.Allocator.GetPool(poolName) == nil {
 		return ErrPortPoolAllocatorNotReady
 	}
@@ -263,21 +322,35 @@ func (r *CLBBindingReconciler[T]) ensureCLBBinding(ctx context.Context, bd clbbi
 
 var ErrListenerNotExpected = errors.New("listener not expected")
 
-func (r *CLBBindingReconciler[T]) ensureListenerExpected(ctx context.Context, binding *networkingv1alpha1.PortBindingStatus, lis *clb.Listener) (*networkingv1alpha1.PortBindingStatus, error) {
+func (r *CLBBindingReconciler[T]) ensureListenerExpected(ctx context.Context, bd clbbinding.CLBBinding, binding *networkingv1alpha1.PortBindingStatus, lis *clb.Listener) (*networkingv1alpha1.PortBindingStatus, error) {
+	// 复用「端口上已有监听器」这条路径前必须确认端口仍属于本对象。
+	// 否则只要端口号相同就收养别人的监听器，会让两个绑定都显示 Bound，
+	// 而先分配方的监听器早已被替换，其对外地址实际打到另一方后端。
+	if !r.verifyPortOwnership(bd, binding) {
+		msg := fmt.Sprintf(
+			"port %s/%s:%d-%d/%s is not owned by this binding, drop the record and reallocate",
+			binding.Pool, binding.LoadbalancerId, binding.LoadbalancerPort,
+			util.GetValue(binding.LoadbalancerEndPort), binding.Protocol,
+		)
+		r.Recorder.Event(bd.GetObject(), corev1.EventTypeWarning, "PortOwnershipConflict", msg)
+		log.FromContext(ctx).Info(msg)
+		r.releaseOwnPort(bd, binding) // 不是持有者时为空操作，保证不会误删他人占用
+		return nil, errors.Wrap(ErrPortNotOwned, msg)
+	}
 	if lis.Port != int64(binding.LoadbalancerPort) || lis.EndPort != int64(util.GetValue(binding.LoadbalancerEndPort)) || lis.Protocol != binding.Protocol { // 不符预期，删除监听器
 		if err := clb.DeleteListenerById(ctx, binding.Region, binding.LoadbalancerId, lis.ListenerId); err != nil {
 			if clb.IsLoadBalancerNotExistsError(err) { // lb 不存在，删除 binding，清理缓存
 				clb.DeleteListenerCache(clb.LBKey{LbId: binding.LoadbalancerId, Region: binding.Region})
 				return nil, nil
 			} else if clb.IsListenerNotFound(err) { // 监听器不存在，删除binding, 清理缓存
-				clb.GetListenerCache(clb.LBKey{LbId: binding.LoadbalancerId, Region: binding.Region}).EnsureRemoved(ctx, binding.LoadbalancerPort, binding.Protocol)
+				clb.GetListenerCache(clb.LBKey{LbId: binding.LoadbalancerId, Region: binding.Region}).EnsureRemovedById(ctx, binding.LoadbalancerPort, binding.Protocol, lis.ListenerId)
 				return nil, nil
 			}
 			// 删除失败，返回错误
 			return nil, errors.WithStack(err)
 		} else {
-			// 删除成功，清理缓存
-			clb.GetListenerCache(clb.LBKey{LbId: binding.LoadbalancerId, Region: binding.Region}).EnsureRemoved(ctx, binding.LoadbalancerPort, binding.Protocol)
+			// 删除成功，清理缓存（仅删除预期 listenerId 的条目，避免抹掉别人刚写入的缓存）
+			clb.GetListenerCache(clb.LBKey{LbId: binding.LoadbalancerId, Region: binding.Region}).EnsureRemovedById(ctx, binding.LoadbalancerPort, binding.Protocol, lis.ListenerId)
 		}
 		return binding, ErrListenerNotExpected
 	}
@@ -336,7 +409,11 @@ func (r *CLBBindingReconciler[T]) createListener(ctx context.Context, bd clbbind
 		return nil, errors.Wrapf(err, "lb %q not exists when create listener %d/%s", binding.LoadbalancerId, binding.LoadbalancerPort, binding.Protocol)
 	}
 
-	if clb.IsPortCheckFailedError(err) { // 已有监听器占用该端口，对比下监听器是否符合预期，更新缓存
+	// 端口被占用时走回查与归属校验：
+	// - InvalidParameter.PortCheckFailed：端口已被其它监听器占用；
+	// - InvalidParameter: Dumplicate ports：同批请求里出现重复端口。
+	// 两者都不能直接把绑定置 Failed，否则一条脏端口会拖垮同批其它绑定。
+	if clb.IsPortCheckFailedError(err) || clb.IsDuplicatePortsError(err) {
 		lis, err := clb.GetListenerByPort(ctx, binding.Region, binding.LoadbalancerId, int64(binding.LoadbalancerPort), binding.Protocol)
 		if err != nil {
 			return binding, errors.WithStack(err)
@@ -352,7 +429,7 @@ func (r *CLBBindingReconciler[T]) createListener(ctx context.Context, bd clbbind
 			}
 		} else { // 存在
 			// 检查是否符合预期
-			binding, err = r.ensureListenerExpected(ctx, binding, lis)
+			binding, err = r.ensureListenerExpected(ctx, bd, binding, lis)
 			if err != nil {
 				return binding, errors.WithStack(err)
 			}
@@ -405,10 +482,10 @@ func (r *CLBBindingReconciler[T]) ensureListenerWithPool(ctx context.Context, bd
 		log.Info("remove allocated clbbinding due to lb not exists")
 		r.recordPortBindingRemoved(bd, binding)
 		// 池有效，按池实际配置判断预创建模式，不再一律按动态模式删除监听器。
-		if err := r.cleanupPortBinding(ctx, binding, log, pool.IsPrecreateListenerEnabled()); err != nil {
+		if err := r.cleanupPortBinding(ctx, bd, binding, log, pool.IsPrecreateListenerEnabled(), nil); err != nil {
 			return binding, errors.WithStack(err)
 		}
-		if portpool.Allocator.ReleaseBinding(binding) {
+		if portpool.Allocator.ReleaseBinding(binding, bindingHolder(bd)) == portpool.ReleaseOK {
 			notifyPortPoolReconcile(binding.Pool)
 		}
 		return nil, nil
@@ -475,7 +552,7 @@ func (r *CLBBindingReconciler[T]) ensureListenerWithPool(ctx context.Context, bd
 		}
 		if lis != nil { // 如果存在，检测已有监听器是否符合预期
 			log.V(3).Info("listener found use port and protocol")
-			binding, err = r.ensureListenerExpected(ctx, binding, lis)
+			binding, err = r.ensureListenerExpected(ctx, bd, binding, lis)
 			if err != nil {
 				return binding, errors.WithStack(err)
 			}
@@ -502,7 +579,7 @@ func (r *CLBBindingReconciler[T]) ensureListenerWithPool(ctx context.Context, bd
 		}
 	} else { // 通过 ID 查到了监听器，对比是否符合预期
 		log.V(3).Info("found listener id, ensureListenerExpected", "lis", lis)
-		binding, err = r.ensureListenerExpected(ctx, binding, lis)
+		binding, err = r.ensureListenerExpected(ctx, bd, binding, lis)
 		if err != nil {
 			return binding, errors.WithStack(err)
 		}
@@ -589,7 +666,7 @@ func (r *CLBBindingReconciler[T]) ensureBackendBindings(ctx context.Context, bd 
 			binding, err := r.ensureListenerWithPool(ctx, bd, binding, pool)
 			// 如果 listener 无误、当前 binding 不需要被清理、且 rs 有 IP，那么确保 listener 要绑定到 rs
 			if needBind && err == nil && binding != nil {
-				err = r.ensurePortBound(ctx, bd, backend, binding)
+				binding, err = r.ensurePortBound(ctx, bd, backend, binding)
 			}
 			result <- Result{Binding: binding, Err: err}
 		}(status.PortBindings[i].DeepCopy())
@@ -810,12 +887,12 @@ func patchResult(ctx context.Context, c client.Client, obj client.Object, result
 	return nil
 }
 
-func (r *CLBBindingReconciler[T]) ensurePortBound(ctx context.Context, bd clbbinding.CLBBinding, backend clbbinding.Backend, binding *networkingv1alpha1.PortBindingStatus) error {
+func (r *CLBBindingReconciler[T]) ensurePortBound(ctx context.Context, bd clbbinding.CLBBinding, backend clbbinding.Backend, binding *networkingv1alpha1.PortBindingStatus) (*networkingv1alpha1.PortBindingStatus, error) {
 	log := log.FromContext(ctx, "binding", binding)
 	log.V(3).Info("ensurePortBound", "binding", *binding)
 	targets, err := clb.DescribeTargetsTryBatch(ctx, binding.Region, binding.LoadbalancerId, binding.ListenerId)
 	if err != nil {
-		return errors.WithStack(err)
+		return binding, errors.WithStack(err)
 	}
 	// 根据 CLB 的 IP 版本选择后端 IP 地址
 	backendIP := backend.GetIP() // 默认使用 IPv4
@@ -846,19 +923,28 @@ func (r *CLBBindingReconciler[T]) ensurePortBound(ctx context.Context, bd clbbin
 			ip := target.TargetIP
 			other, err := bd.GetAssociatedObjectByIP(ctx, r.Client, ip)
 			if err != nil {
-				return errors.WithStack(err)
+				return binding, errors.WithStack(err)
 			}
 			if other != nil {
 				// IP 被另一个对象持有，判断是否通过其自己的 CLBBinding 合法占用了同一监听器
 				owned, err := bd.IsListenerOwnedByBackend(ctx, r.Client, other, binding.ListenerId)
 				if err != nil {
-					return errors.WithStack(err)
+					return binding, errors.WithStack(err)
 				}
 				if owned {
-					// 真冲突：该 IP 被另一对象合法绑在同一监听器，保护，不动
-					msg := fmt.Sprintf("port conflict due to %s:%d/%s is already bound to %s", binding.LoadbalancerId, binding.LoadbalancerPort, binding.Protocol, other.GetName())
+					// 对方已通过自己的绑定占用了这个监听器，且其后端正在服务。
+					// 不能删除对方 target，也不能把本绑定标记为 Bound：
+					// 释放本对象的端口记录并丢弃这条绑定，下一轮重新分配空闲端口。
+					msg := fmt.Sprintf("port conflict due to %s:%d/%s is already bound to %s, yield and reallocate",
+						binding.LoadbalancerId, binding.LoadbalancerPort, binding.Protocol, other.GetName())
 					r.Recorder.Event(bd.GetObject(), corev1.EventTypeWarning, "OtherTargetBound", msg)
-					return nil
+					portpool.Allocator.BlockPort(
+						portpool.NewLBKeyFromBinding(binding),
+						portpool.NewProtocolPortFromBinding(binding),
+						conflictCooldown,
+					)
+					r.releaseOwnPort(bd, binding)
+					return nil, errors.Wrap(ErrOtherTargetBound, msg)
 				}
 				// 非合法占用（IP 被无关对象复用）：记一条事件，放行清理
 				r.Recorder.Eventf(bd.GetObject(), corev1.EventTypeNormal, "ReclaimStaleTarget",
@@ -868,17 +954,17 @@ func (r *CLBBindingReconciler[T]) ensurePortBound(ctx context.Context, bd clbbin
 		}
 		r.Recorder.Eventf(bd.GetObject(), corev1.EventTypeNormal, "DeregisterTarget", "remove unexpected target: %v", targetToDelete)
 		if err := clb.DeregisterTargetsForListener(ctx, binding.Region, binding.LoadbalancerId, binding.ListenerId, targetToDelete...); err != nil {
-			return errors.WithStack(err)
+			return binding, errors.WithStack(err)
 		}
 	}
 	// 绑定后端
 	if !alreadyAdded {
 		if err := clb.RegisterTarget(ctx, binding.Region, binding.LoadbalancerId, binding.ListenerId, backendTarget); err != nil {
-			return errors.WithStack(err)
+			return binding, errors.WithStack(err)
 		}
 	}
 	// 到这里，能确保后端 已绑定到所有 lb 监听器
-	return nil
+	return binding, nil
 }
 
 var (
@@ -933,10 +1019,33 @@ func backendHasIP(backend clbbinding.Backend, bindings []networkingv1alpha1.Port
 
 func (r *CLBBindingReconciler[T]) ensurePortAllocated(ctx context.Context, bd clbbinding.CLBBinding) error {
 	status := bd.GetStatus()
+	holder := bindingHolder(bd)
 	bindings := make(map[portKey]*networkingv1alpha1.PortBindingStatus)
 	newBindings := []networkingv1alpha1.PortBindingStatus{}
 	for i := range status.PortBindings {
 		binding := &status.PortBindings[i]
+		// 校验 status 中的端口记录仍然属于本对象。以下情况会在对账时暴露：
+		// 同名对象重建后旧记录残留、缓存重建时同一端口被多个绑定声明（落败方）、
+		// 以及历史版本留下的重复分配数据。不校验就会一直沿用错误端口。
+		if !r.verifyPortOwnership(bd, binding) {
+			if pool := portpool.Allocator.GetPool(binding.Pool); pool != nil && !pool.IsLbExists(portpool.NewLBKeyFromBinding(binding)) {
+				// LB 已不在池中，保留记录交给 ensureListener 清理监听器，
+				// 不能在这里直接丢弃，否则监听器会泄漏。
+				key := portKey{Port: binding.Port, Protocol: binding.Protocol, Pool: binding.Pool}
+				bindings[key] = binding
+				newBindings = append(newBindings, *binding)
+				continue
+			}
+			msg := fmt.Sprintf(
+				"port %s/%s:%d-%d/%s is no longer owned by this binding, drop the record and reallocate",
+				binding.Pool, binding.LoadbalancerId, binding.LoadbalancerPort,
+				util.GetValue(binding.LoadbalancerEndPort), binding.Protocol,
+			)
+			r.Recorder.Event(bd.GetObject(), corev1.EventTypeWarning, "PortOwnershipConflict", msg)
+			log.FromContext(ctx).Info(msg)
+			r.releaseOwnPort(bd, binding)
+			continue
+		}
 		key := portKey{
 			Port:     binding.Port,
 			Protocol: binding.Protocol,
@@ -978,10 +1087,35 @@ LOOP_PORT:
 				})
 			}
 		}
+		existingCount := 0
 		for _, key := range keys {
-			if _, exists := bindings[key]; exists { // 已分配端口，跳过
-				continue LOOP_PORT
+			if _, exists := bindings[key]; exists {
+				existingCount++
 			}
+		}
+		if existingCount == len(keys) { // 该端口期望的所有协议和池都已分配，跳过
+			continue LOOP_PORT
+		}
+		if existingCount > 0 {
+			// 同一端口组内仅剩部分记录（例如 TCPUDP 仅剩 UDP，或多池仅剩部分池）：
+			// 释放并移除残余的半条记录，由下面整组重新分配，避免绑定缺失部分端口却进入 Bound/Ready。
+			dropKeys := make(map[portKey]struct{}, len(keys))
+			for _, key := range keys {
+				if b, exists := bindings[key]; exists {
+					r.releaseOwnPort(bd, b)
+					delete(bindings, key)
+					dropKeys[key] = struct{}{}
+				}
+			}
+			filtered := newBindings[:0]
+			for _, b := range newBindings {
+				k := portKey{Port: b.Port, Protocol: b.Protocol, Pool: b.Pool}
+				if _, drop := dropKeys[k]; drop {
+					continue
+				}
+				filtered = append(filtered, b)
+			}
+			newBindings = filtered
 		}
 		// 未分配端口，先检查证书配置
 		var certId *string
@@ -1020,10 +1154,12 @@ LOOP_PORT:
 			}
 		}
 		before := time.Now()
-		allocated, err := portpool.Allocator.Allocate(ctx, port.Pools, port.Protocol, util.GetValue(port.UseSamePortAcrossPools))
+		allocated, err := portpool.Allocator.Allocate(ctx, port.Pools, port.Protocol, util.GetValue(port.UseSamePortAcrossPools), holder)
 		cost := time.Since(before)
 		log.FromContext(ctx).V(3).Info("allocate port", "cost", cost.String(), "allocated", allocated.String(), "protocol", port.Protocol, "pools", port.Pools, "useSamePortAcrossPools", util.GetValue(port.UseSamePortAcrossPools), "err", err)
 		if err != nil {
+			// 本次已分配的端口一并释放，避免分配失败时泄漏占用
+			releasePorts()
 			return errors.WithStack(err)
 		}
 
@@ -1065,9 +1201,16 @@ LOOP_PORT:
 			status.State = networkingv1alpha1.CLBBindingStateAllocated
 		}
 		if err := r.Status().Update(ctx, bd.GetObject()); err != nil {
-			// 更新状态失败，释放已分配端口
+			// 更新状态失败，释放已分配端口（按持有者校验，不会误删已被他人接管的端口）
 			releasePorts()
 			return errors.WithStack(err)
+		}
+		// 端口记录已落盘，把内存预占转为已提交，周期对账时才会以 status 为准。
+		for _, allocatedPort := range allocatedPorts {
+			if !allocatedPort.Commit() {
+				log.FromContext(ctx).Info("allocation record was replaced during commit, will reconcile again",
+					"pool", allocatedPort.Name, "lb", allocatedPort.LbId, "port", allocatedPort.Port)
+			}
 		}
 		for _, pool := range allocatedPorts.Pools() {
 			notifyPortPoolReconcile(pool)
@@ -1124,6 +1267,26 @@ func (r *CLBBindingReconciler[T]) ensureState(ctx context.Context, bd clbbinding
 	return nil
 }
 
+// sameBackendGeneration 判断当前同名后端是否仍是本 binding 对应的那一代对象。
+// 滚动更新时旧 Pod 删除、新 Pod 可能复用同一 IP，此时旧 CPB 的 cleanup 不能
+// 按 IP 去解绑新一代绑定的 target。没有 ownerReference（例如保留 IP 场景）时
+// 无法判断代次，按同一对象处理。
+func sameBackendGeneration(bd clbbinding.CLBBinding, backend clbbinding.Backend) bool {
+	if backend == nil {
+		return false
+	}
+	refs := bd.GetObject().GetOwnerReferences()
+	if len(refs) == 0 {
+		return true
+	}
+	for _, ref := range refs {
+		if ref.UID == backend.GetObject().GetUID() {
+			return true
+		}
+	}
+	return false
+}
+
 // 清理 CLBBinding
 func (r *CLBBindingReconciler[T]) cleanup(ctx context.Context, bd T) (result ctrl.Result, err error) {
 	anno := bd.GetAnnotations()
@@ -1139,6 +1302,14 @@ func (r *CLBBindingReconciler[T]) cleanup(ctx context.Context, bd T) (result ctr
 	if err = r.ensureState(ctx, bd, networkingv1alpha1.CLBBindingStateDeleting); err != nil {
 		return result, errors.WithStack(err)
 	}
+	// 预先取出后端对象：解绑 target 时只能解绑本代后端的 target。
+	backend, backendErr := bd.GetAssociatedObject(ctx, r.Client)
+	if backendErr != nil {
+		if !apierrors.IsNotFound(errors.Cause(backendErr)) {
+			return result, errors.WithStack(backendErr)
+		}
+		backend = nil
+	}
 	ch := make(chan error)
 	controllerutil.ContainsFinalizer(bd.GetObject(), constant.Finalizer)
 	for i := range status.PortBindings {
@@ -1152,7 +1323,7 @@ func (r *CLBBindingReconciler[T]) cleanup(ctx context.Context, bd T) (result ctr
 				ch <- r.cleanupPortBindingWithoutPool(ctx, bd, binding, log)
 				return
 			}
-			ch <- r.cleanupPortBinding(ctx, binding, log, isListenerPrecreated)
+			ch <- r.cleanupPortBinding(ctx, bd, binding, log, isListenerPrecreated, backend)
 		}(status.PortBindings[i].DeepCopy())
 	}
 	for range status.PortBindings {
@@ -1170,11 +1341,12 @@ func (r *CLBBindingReconciler[T]) cleanup(ctx context.Context, bd T) (result ctr
 	if err := r.Update(ctx, bd.GetObject()); err != nil {
 		return result, errors.WithStack(err)
 	}
-	// 释放已分配端口
+	// 释放已分配端口：只释放仍属于本对象的记录，过期 cleanup 不会抹掉新持有者的占用
 	log.V(5).Info("release allocated ports", "bindings", status.PortBindings)
+	holder := bindingHolder(bd)
 	pools := make(map[string]struct{})
 	for _, binding := range status.PortBindings {
-		if portpool.Allocator.ReleaseBinding(&binding) {
+		if portpool.Allocator.ReleaseBinding(&binding, holder) == portpool.ReleaseOK {
 			pools[binding.Pool] = struct{}{}
 		}
 	}
@@ -1182,7 +1354,7 @@ func (r *CLBBindingReconciler[T]) cleanup(ctx context.Context, bd T) (result ctr
 		notifyPortPoolReconcile(pool)
 	}
 	// 清理完成，检查 obj 是否是正常状态，如果是，通常是手动删除 CLBBinding 场景，此时触发一次 obj 对账，让被删除的 CLBBinding 重新创建出来
-	backend, err := bd.GetAssociatedObject(ctx, r.Client)
+	backend, err = bd.GetAssociatedObject(ctx, r.Client)
 	if err != nil {
 		if apierrors.IsNotFound(err) { // 后端没有重建出来，忽略
 			return result, nil
@@ -1253,47 +1425,77 @@ func (r *CLBBindingReconciler[T]) cleanupPortBindingWithoutPool(ctx context.Cont
 }
 
 // 解绑：
-// 1）预创建监听器场景：解绑 rs
-// 2）其它：删除监听器
-func (r *CLBBindingReconciler[T]) cleanupPortBinding(ctx context.Context, binding *networkingv1alpha1.PortBindingStatus, log logr.Logger, isListenerPrecreated bool) error {
+// 1）预创建监听器场景：解绑本代后端的 target，监听器保留
+// 2）其它：按记录的 listenerId 删除监听器
+func (r *CLBBindingReconciler[T]) cleanupPortBinding(ctx context.Context, bd clbbinding.CLBBinding, binding *networkingv1alpha1.PortBindingStatus, log logr.Logger, isListenerPrecreated bool, backend clbbinding.Backend) error {
 	log.V(2).Info("cleanupPortBinding")
 	if isListenerPrecreated { // 预创建监听器，仅解绑 rs
-		if binding.ListenerId != "" {
-			clb.DeregisterAllTargetsTryBatch(ctx, binding.Region, binding.LoadbalancerId, binding.ListenerId)
+		if binding.ListenerId == "" {
+			return nil
+		}
+		if !sameBackendGeneration(bd, backend) {
+			// 后端已被同名新对象替代（或已删除）：监听器上的 target 属于新一代绑定，
+			// 不能调用 DeregisterAllTargets 把对方的后端一起清掉。
+			log.Info("skip deregister targets: backend has been replaced or removed",
+				"listenerId", binding.ListenerId, "lb", binding.LoadbalancerId)
+			return nil
+		}
+		target := clb.Target{TargetIP: backend.GetIP(), TargetPort: int64(binding.Port)}
+		if util.IsIPv6LB(binding.AddressIPVersion) && backend.GetIPv6() != "" {
+			target.TargetIP = backend.GetIPv6()
+		}
+		if target.TargetIP == "" {
+			return nil
+		}
+		if err := clb.DeregisterTargetsForListener(ctx, binding.Region, binding.LoadbalancerId, binding.ListenerId, &target); err != nil {
+			errCause := errors.Cause(err)
+			if clb.IsLoadBalancerNotExistsError(errCause) || clb.IsListenerNotFound(errCause) {
+				log.Info("listener or lb not found when deregister target, ignore")
+				return nil
+			}
+			return errors.WithStack(err)
 		}
 		return nil
 	}
-	// 非预创建监听器，直接删除监听器并清理缓存
-	clb.GetListenerCache(clb.LBKey{Region: binding.Region, LbId: binding.LoadbalancerId}).EnsureRemoved(ctx, binding.LoadbalancerPort, binding.Protocol)
-	err := clb.DeleteListenerByIdOrPort(ctx, binding.Region, binding.LoadbalancerId, binding.ListenerId, int64(binding.LoadbalancerPort), binding.Protocol)
-	if err != nil {
+	// 非预创建监听器：只能按 status 中记录的 listenerId 删除。
+	// 没有 listenerId 时无法证明监听器归属，按端口盲删会删掉后来者刚创建的监听器，
+	// 这条路径是「先分配方 listenerId 消失、双方都 Bound」的直接来源。
+	if binding.ListenerId == "" {
+		msg := fmt.Sprintf(
+			"skip deleting listener for %s/%s:%d/%s: listener id is missing, ownership cannot be proven",
+			binding.Pool, binding.LoadbalancerId, binding.LoadbalancerPort, binding.Protocol,
+		)
+		r.Recorder.Event(bd.GetObject(), corev1.EventTypeWarning, "ListenerIdMissing", msg)
+		log.Info(msg)
+		return nil
+	}
+	cache := clb.GetListenerCache(clb.LBKey{Region: binding.Region, LbId: binding.LoadbalancerId})
+	if err := clb.DeleteListenerById(ctx, binding.Region, binding.LoadbalancerId, binding.ListenerId); err != nil {
 		errCause := errors.Cause(err)
-		switch errCause {
-		case clb.ErrListenerNotFound: // 监听器不存在，忽略
-			log.Info("delete listener while listener not found, ignore")
+		switch {
+		case clb.IsListenerNotFound(errCause), clb.IsLoadBalancerNotExistsError(errCause):
+			log.Info("listener or lb not found when cleanup, ignore")
+			cache.EnsureRemovedById(ctx, binding.LoadbalancerPort, binding.Protocol, binding.ListenerId)
 			return nil
-		case clb.ErrOtherListenerNotFound:
-			// 批量删除时因同批其它监听器已被并发删除导致本批次未删除，按端口慢路径重试
-			// （重新查询最新 listenerId 再删，若已不存在则忽略）
-			log.Info("delete listener conflict with other listener not found, retry by port")
-			if _, err := clb.DeleteListenerByPort(ctx, binding.Region, binding.LoadbalancerId, int64(binding.LoadbalancerPort), binding.Protocol); err != nil {
-				if clb.IsListenerNotFound(err) {
+		case errCause == clb.ErrOtherListenerNotFound:
+			// 同批其它监听器已被并发删除导致本批未执行：按自己的 listenerId 重试，
+			// 不再按端口反查后删除（那样可能删掉别人的监听器）。
+			log.Info("delete listener conflict with other listener not found, retry by listener id")
+			if err := clb.DeleteListener(ctx, binding.Region, binding.LoadbalancerId, binding.ListenerId); err != nil {
+				if clb.IsListenerNotFound(errors.Cause(err)) || clb.IsLoadBalancerNotExistsError(errors.Cause(err)) {
+					cache.EnsureRemovedById(ctx, binding.LoadbalancerPort, binding.Protocol, binding.ListenerId)
 					return nil
 				}
 				return errors.WithStack(err)
 			}
+			cache.EnsureRemovedById(ctx, binding.LoadbalancerPort, binding.Protocol, binding.ListenerId)
 			return nil
 		default:
-			if clb.IsLoadBalancerNotExistsError(errCause) { // lb 不存在，忽略
-				log.Info("lb not found, ignore when cleanup listener")
-				return nil
-			}
+			return errors.WithStack(err)
 		}
-		// 其它错误，不释放端口，返回错误
-		return errors.WithStack(err)
-	} else { // 没有错误，删除成功
-		return nil
 	}
+	cache.EnsureRemovedById(ctx, binding.LoadbalancerPort, binding.Protocol, binding.ListenerId)
+	return nil
 }
 
 func generatePortsFromAnnotation(anno string) (ports []networkingv1alpha1.PortEntry, err error) {

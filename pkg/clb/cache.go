@@ -90,6 +90,23 @@ func (c *ListenerCache) EnsureRemoved(ctx context.Context, port uint16, protocol
 	}
 }
 
+// EnsureRemovedById 仅在缓存中的监听器 ID 与预期一致时删除缓存条目。
+// 端口可能已被另一个绑定重新占用，按端口无条件删除会把新绑定的缓存一起抹掉。
+func (c *ListenerCache) EnsureRemovedById(ctx context.Context, port uint16, protocol, listenerId string) bool {
+	portKey := PortKey{
+		Port:     port,
+		Protocol: protocol,
+	}
+	c.mux.Lock()
+	defer c.mux.Unlock()
+	lis, ok := c.Listeners[portKey]
+	if !ok || lis == nil || lis.ListenerId != listenerId {
+		return false
+	}
+	delete(c.Listeners, portKey)
+	return true
+}
+
 func (c *ListenerCache) Get(ctx context.Context, port uint16, protocol string, cacheOnly bool) (*Listener, error) {
 	portKey := PortKey{
 		Port:     port,
