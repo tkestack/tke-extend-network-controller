@@ -4,14 +4,15 @@ import (
 	"context"
 	"fmt"
 	"iter"
-	"reflect"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	networkingv1alpha1 "github.com/tkestack/tke-extend-network-controller/api/v1alpha1"
 	"github.com/tkestack/tke-extend-network-controller/internal/constant"
 
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 )
 
@@ -59,10 +60,16 @@ type PortAllocation struct {
 	ProtocolPort
 	*PortPool
 	LBKey
+	Holder Holder
 }
 
-func (pa PortAllocation) Release() {
-	pa.ReleasePort(pa.LBKey, pa.ProtocolPort)
+func (pa PortAllocation) Release() ReleaseResult {
+	return pa.ReleasePort(pa.LBKey, pa.ProtocolPort, pa.Holder)
+}
+
+// Commit 标记本次分配已成功写入 binding status，可以被对账重建确认。
+func (pa PortAllocation) Commit() bool {
+	return pa.PortPool.Commit(pa.LBKey, pa.ProtocolPort, pa.Holder)
 }
 
 type PortAllocations []PortAllocation
@@ -96,6 +103,14 @@ func (pas PortAllocations) Release() {
 	}
 }
 
+// Commit 将本次分配标记为已落盘；未提交的分配在内存中被视为预占，
+// 周期对账时只要仍在其有效期内就会保留。
+func (pas PortAllocations) Commit() {
+	for _, pa := range pas {
+		pa.Commit()
+	}
+}
+
 type CreateLbResult int
 
 const (
@@ -119,6 +134,9 @@ type LBKey struct {
 	Region string
 }
 
+// portTakenFunc 判断其它端口池是否已占用该 LB 上的指定端口。
+type portTakenFunc func(lbKey LBKey, port ProtocolPort, excludePool string) bool
+
 type MaxPort struct {
 	Tcp uint16
 	Udp uint16
@@ -135,9 +153,23 @@ func NewLBKeyFromBinding(binding *networkingv1alpha1.PortBindingStatus) LBKey {
 	return NewLBKey(binding.LoadbalancerId, binding.Region)
 }
 
+// allocation 是内存分配表中的一条记录。
+//
+// pending 表示端口已在内存中预占，但对应 binding status 尚未写成功。
+// 周期对账用 binding status 重建分配表时必须保留未过期的预占记录，
+// 否则正在提交中的端口会被当作空闲而重复分配。
+type allocation struct {
+	holder      Holder
+	poolUID     types.UID
+	pending     bool
+	createdAt   time.Time
+	committedAt time.Time
+}
+
 // PortPool 管理单个端口池的状态
 type PortPool struct {
 	Name                 string
+	UID                  types.UID
 	LbPolicy             string
 	LbBlacklist          map[LBKey]struct{}
 	lbBlacklist          []string
@@ -145,10 +177,15 @@ type PortPool struct {
 	scaleUpRequested     atomic.Bool // 是否有扩容请求
 	scaleUpJustCompleted atomic.Bool // 是否刚完成扩容（用于吸收一轮分配失败）
 	mu                   sync.Mutex
-	cache                map[LBKey]map[ProtocolPort]struct{}
-	lbList               []LBKey
-	opMu                 sync.RWMutex // 保护池停用与在途绑定写操作的排空，与保护端口缓存的 mu 分离
-	deactivated          bool         // 池已停用（删除中/已移出分配器），拒绝新的绑定写操作
+	// cache 保存所有已分配端口，即使 LB 暂时不可分配也不删除记录。
+	// 删除记录会让端口重新变为空闲，是重复分配的直接来源。
+	cache map[LBKey]map[ProtocolPort]allocation
+	// allocatable 是当前可用于新分配的 LB 集合，与 cache 分开维护：
+	// LB 被临时移出（黑名单、池 spec 变更）只影响新分配，不影响已有占用。
+	allocatable map[LBKey]struct{}
+	lbList      []LBKey
+	opMu        sync.RWMutex // 保护池停用与在途绑定写操作的排空，与保护端口缓存的 mu 分离
+	deactivated bool         // 池已停用（删除中/已移出分配器），拒绝新的绑定写操作
 }
 
 // BeginOperation 申请该池的操作许可（持读锁）。若池为 nil 或已停用返回 false。
@@ -211,8 +248,8 @@ func (pp *PortPool) IsProtocolPrecreated(protocol string) bool {
 	}
 }
 
-func (pp *PortPool) getCache() iter.Seq2[LBKey, map[ProtocolPort]struct{}] {
-	return func(yield func(LBKey, map[ProtocolPort]struct{}) bool) {
+func (pp *PortPool) getCache() iter.Seq2[LBKey, map[ProtocolPort]allocation] {
+	return func(yield func(LBKey, map[ProtocolPort]allocation) bool) {
 		switch pp.LbPolicy {
 		case constant.LbPolicyInOrder, constant.LbPolicyUniform: // 有序分配 或 均匀分配
 			if pp.LbPolicy == constant.LbPolicyUniform { // 如果是均匀分配，则需要按已分配数量排序，找分配数量最小的 lb 分配
@@ -229,11 +266,11 @@ func (pp *PortPool) getCache() iter.Seq2[LBKey, map[ProtocolPort]struct{}] {
 				}
 			}
 		default: // 默认用 Random，按 map 的 key 顺序遍历（golang map 的 key 是无序的，每次遍历顺序随机）
-			for lbKey, allocated := range pp.cache {
+			for lbKey := range pp.allocatable {
 				if _, exists := pp.LbBlacklist[lbKey]; exists { // 若 lb 在黑名单中，则跳过
 					continue
 				}
-				if !yield(lbKey, allocated) { // 若 yield 返回 false 则中断
+				if !yield(lbKey, pp.cache[lbKey]) { // 若 yield 返回 false 则中断
 					return
 				}
 			}
@@ -241,17 +278,20 @@ func (pp *PortPool) getCache() iter.Seq2[LBKey, map[ProtocolPort]struct{}] {
 	}
 }
 
+// IsLbExists 判断 LB 当前是否可用于新分配（不影响已有分配记录的保留）。
 func (pp *PortPool) IsLbExists(key LBKey) bool {
 	pp.mu.Lock()
 	defer pp.mu.Unlock()
-	_, exists := pp.cache[key]
+	_, exists := pp.allocatable[key]
 	return exists
 }
 
-func (pp *PortPool) AllocatePortFromRange(ctx context.Context, startPort, endPort, quota, segmentLength uint16, protocol string) ([]PortAllocation, bool) {
+// AllocatePortFromRange 从池的端口范围内分配一个端口段。
+// quota 按本池在该 LB 上的监听器数量校验。
+func (pp *PortPool) AllocatePortFromRange(ctx context.Context, startPort, endPort, quota, segmentLength uint16, protocol string, holder Holder, portTaken portTakenFunc) ([]PortAllocation, bool) {
 	pp.mu.Lock()
 	defer pp.mu.Unlock()
-	if len(pp.cache) == 0 {
+	if len(pp.allocatable) == 0 {
 		return nil, true
 	}
 	portNum := 1
@@ -269,7 +309,7 @@ func (pp *PortPool) AllocatePortFromRange(ctx context.Context, startPort, endPor
 			if segmentLength > 1 {
 				endPort = port + segmentLength - 1
 			}
-			if result := pp.tryAllocateFromLb(lb, allocated, port, endPort, protocol); len(result) > 0 {
+			if result := pp.tryAllocateFromLb(lb, allocated, port, endPort, protocol, holder, portTaken); len(result) > 0 {
 				return result, false
 			}
 		}
@@ -308,11 +348,19 @@ func (pp *PortPool) MarkScaleUpCompleted() {
 }
 
 // 尝试从 lb 中分配端口
-func (pp *PortPool) tryAllocateFromLb(lbKey LBKey, allocated map[ProtocolPort]struct{}, port, endPort uint16, protocol string) []PortAllocation {
+func (pp *PortPool) tryAllocateFromLb(lbKey LBKey, allocated map[ProtocolPort]allocation, port, endPort uint16, protocol string, holder Holder, portTaken portTakenFunc) []PortAllocation {
+	if allocated == nil { // LB 尚未登记到缓存，不能分配，也不能写 nil map
+		return nil
+	}
 	ports := portsToAllocate(port, endPort, protocol)
 	// 确保所有待分配的端口都未被分配，也如果是预创建监听器，确保待分配的端口都在预创建端口范围内
 	for _, port := range ports {
-		if _, exists := allocated[port.Key()]; exists { // 有端口已被占用，标记无法分配
+		if _, exists := allocated[port.Key()]; exists { // 本池记录中已被占用
+			return nil
+		}
+		// 同一 CLB 上的端口空间由所有端口池共享，池名不同也要视为占用；
+		// 否则共用 CLB 的两个池会各自把同一端口分配给不同 Pod。
+		if portTaken != nil && portTaken(lbKey, port, pp.Name) {
 			return nil
 		}
 		if pp.maxPort != nil { // 启用了监听器预创建，确保待分配的端口都在预创建端口范围内，否则标记无法分配
@@ -331,12 +379,14 @@ func (pp *PortPool) tryAllocateFromLb(lbKey LBKey, allocated map[ProtocolPort]st
 		}
 	}
 	result := []PortAllocation{}
+	record := allocation{holder: holder, poolUID: pp.UID, pending: true, createdAt: time.Now()}
 	for _, port := range ports {
-		allocated[port.Key()] = struct{}{}
+		allocated[port.Key()] = record
 		pa := PortAllocation{
 			PortPool:     pp,
 			ProtocolPort: port,
 			LBKey:        lbKey,
+			Holder:       holder,
 		}
 		result = append(result, pa)
 	}
@@ -344,10 +394,10 @@ func (pp *PortPool) tryAllocateFromLb(lbKey LBKey, allocated map[ProtocolPort]st
 }
 
 // 分配指定端口
-func (pp *PortPool) AllocatePort(ctx context.Context, quota int64, port, endPort uint16, protocol string) ([]PortAllocation, bool) {
+func (pp *PortPool) AllocatePort(ctx context.Context, quota int64, port, endPort uint16, protocol string, holder Holder, portTaken portTakenFunc) ([]PortAllocation, bool) {
 	pp.mu.Lock()
 	defer pp.mu.Unlock()
-	if len(pp.cache) == 0 {
+	if len(pp.allocatable) == 0 {
 		return nil, true
 	}
 	quotaExceeded := true
@@ -360,7 +410,7 @@ func (pp *PortPool) AllocatePort(ctx context.Context, quota int64, port, endPort
 			continue
 		}
 		quotaExceeded = false
-		if result := pp.tryAllocateFromLb(lbKey, allocated, port, endPort, protocol); len(result) > 0 {
+		if result := pp.tryAllocateFromLb(lbKey, allocated, port, endPort, protocol, holder, portTaken); len(result) > 0 {
 			return result, false
 		}
 	}
@@ -368,34 +418,79 @@ func (pp *PortPool) AllocatePort(ctx context.Context, quota int64, port, endPort
 	return nil, quotaExceeded
 }
 
+// RemoveLB 将 LB 从可分配集合中移除，但保留其上的分配记录。
+// 已有绑定仍持有这些端口，删掉记录会让端口被重复分配。
 func (pp *PortPool) RemoveLB(lbKey LBKey) bool {
 	pp.mu.Lock()
 	defer pp.mu.Unlock()
-	_, exists := pp.cache[lbKey]
-	if !exists {
+	if _, exists := pp.allocatable[lbKey]; !exists {
 		return false
 	}
-	pp.removeLBUnlock(lbKey)
-	return true
-}
-
-func (pp *PortPool) removeLBUnlock(lbKey LBKey) {
-	delete(pp.cache, lbKey)
+	delete(pp.allocatable, lbKey)
 	pp.lbList = slices.DeleteFunc(pp.lbList, func(lb LBKey) bool {
 		return lb == lbKey
 	})
+	return true
 }
 
-// 释放已分配的端口
-func (pp *PortPool) ReleasePort(lbKey LBKey, port ProtocolPort) bool {
+// ReleasePort 释放已分配的端口，只有持有者匹配时才真正删除记录。
+// 持有者不匹配说明这次释放来自过期对象（例如被重建的同名 Pod 的旧 cleanup）
+// 或已经失效的回滚，此时必须保留原占用，否则该端口会被二次分配。
+func (pp *PortPool) ReleasePort(lbKey LBKey, port ProtocolPort, holder Holder) ReleaseResult {
+	pp.mu.Lock()
+	defer pp.mu.Unlock()
+	cache, exists := pp.cache[lbKey]
+	if !exists {
+		return ReleaseNotFound
+	}
+	key := port.Key()
+	record, exists := cache[key]
+	if !exists {
+		return ReleaseNotFound
+	}
+	if !record.holder.SameOwner(holder) {
+		ppLog.Info("refuse to release port owned by another holder",
+			"pool", pp.Name, "lb", lbKey.LbId, "port", key.Port, "protocol", key.Protocol,
+			"owner", record.holder.String(), "requester", holder.String())
+		return ReleaseNotOwner
+	}
+	delete(cache, key)
+	return ReleaseOK
+}
+
+// Commit 确认某次分配已经写入 binding status。返回 false 表示记录已不存在或已被
+// 其它持有者替换（例如对账发现冲突），调用方应视为本次分配失败并重新分配。
+func (pp *PortPool) Commit(lbKey LBKey, port ProtocolPort, holder Holder) bool {
 	pp.mu.Lock()
 	defer pp.mu.Unlock()
 	cache, exists := pp.cache[lbKey]
 	if !exists {
 		return false
 	}
-	delete(cache, port.Key())
+	key := port.Key()
+	record, exists := cache[key]
+	if !exists || !record.holder.SameOwner(holder) {
+		return false
+	}
+	record.pending = false
+	record.committedAt = time.Now()
+	cache[key] = record
 	return true
+}
+
+// HolderOf 返回指定端口当前的持有者。
+func (pp *PortPool) HolderOf(lbKey LBKey, port ProtocolPort) (Holder, bool) {
+	pp.mu.Lock()
+	defer pp.mu.Unlock()
+	cache, exists := pp.cache[lbKey]
+	if !exists {
+		return Holder{}, false
+	}
+	record, exists := cache[port.Key()]
+	if !exists {
+		return Holder{}, false
+	}
+	return record.holder, true
 }
 
 func (pp *PortPool) AllocatedPorts(lbKey LBKey) uint16 {
@@ -407,36 +502,45 @@ func (pp *PortPool) AllocatedPorts(lbKey LBKey) uint16 {
 	return 0
 }
 
+// HasPortOnLB 判断该池是否已占用指定 LB 上的某个端口。
+func (pp *PortPool) HasPortOnLB(lbKey LBKey, port ProtocolPort) bool {
+	pp.mu.Lock()
+	defer pp.mu.Unlock()
+	if allocated, exists := pp.cache[lbKey]; exists {
+		_, ok := allocated[port.Key()]
+		return ok
+	}
+	return false
+}
+
+// EnsureLbIds 确保可分配的 LB 集合与期望一致。
+// 不在期望列表中的 LB 只是停止新分配，其上的分配记录必须保留：
+// LB 可能因为状态短暂异常、黑名单或 spec 调整被临时移出，再次加入时
+// 如果建空表会遗忘历史占用，随后同一端口被分配给另一个绑定。
 func (pp *PortPool) EnsureLbIds(lbKeys []LBKey) {
 	pp.mu.Lock()
 	defer pp.mu.Unlock()
 
-	if reflect.DeepEqual(lbKeys, pp.lbList) {
-		return
+	if pp.cache == nil {
+		pp.cache = make(map[LBKey]map[ProtocolPort]allocation)
 	}
-
-	lbToDelete := make(map[LBKey]struct{})
-	for lbKey := range pp.cache {
-		lbToDelete[lbKey] = struct{}{}
-	}
-	lbToAdd := []LBKey{}
+	allocatable := make(map[LBKey]struct{}, len(lbKeys))
 	for _, lbKey := range lbKeys {
-		if _, exists := lbToDelete[lbKey]; exists {
-			delete(lbToDelete, lbKey)
-		} else {
-			lbToAdd = append(lbToAdd, lbKey)
-		}
-	}
-	for lbKey := range lbToDelete { // 删除多余的 lb
-		ppLog.Info("remove lb", "lb", lbKey, "pool", pp.Name)
-		pp.removeLBUnlock(lbKey)
-	}
-	// 添加缺失的lb
-	if len(lbToAdd) > 0 {
-		for _, lbKey := range lbToAdd {
+		allocatable[lbKey] = struct{}{}
+		if _, exists := pp.cache[lbKey]; !exists {
 			ppLog.Info("add lb", "lb", lbKey, "pool", pp.Name)
-			pp.cache[lbKey] = make(map[ProtocolPort]struct{})
+			pp.cache[lbKey] = make(map[ProtocolPort]allocation)
 		}
-		pp.lbList = lbKeys
 	}
+	for lbKey := range pp.cache {
+		if _, exists := allocatable[lbKey]; exists {
+			continue
+		}
+		if len(pp.cache[lbKey]) > 0 {
+			ppLog.Info("lb is no longer allocatable, keep existing allocations",
+				"lb", lbKey, "pool", pp.Name, "allocated", len(pp.cache[lbKey]))
+		}
+	}
+	pp.allocatable = allocatable
+	pp.lbList = lbKeys
 }

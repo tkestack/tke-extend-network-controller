@@ -99,11 +99,56 @@ func doBatchCreateListener(apiName, region, lbId, protocol, certId, extensivePar
 	return
 }
 
+// listenerPortKey 是同一 CLB 上真正互斥的端口维度：
+// TCP 与 TCP_SSL 共用 TCP 端口空间，UDP 与 QUIC 共用 UDP 端口空间。
+type listenerPortKey struct {
+	Protocol string
+	Port     int64
+}
+
+func listenerL4Protocol(protocol string) string {
+	switch protocol {
+	case "TCP_SSL":
+		return "TCP"
+	case "QUIC":
+		return "UDP"
+	}
+	return protocol
+}
+
+// dedupeListenerTasks 在同一批请求内按物理端口去重。
+//
+// 不同证书（CertId）的监听器会按 listenerKey 分成不同批次，但它们争用的是
+// 同一个 CLB 端口，因此去重必须在分组之前完成。重复任务单独返回错误，
+// 同批其它任务继续创建，避免一条重复端口让整批监听器创建失败。
+func dedupeListenerTasks(tasks []*CreateListenerTask) (unique, duplicated []*CreateListenerTask) {
+	seen := make(map[listenerPortKey]struct{}, len(tasks))
+	for _, task := range tasks {
+		key := listenerPortKey{Protocol: listenerL4Protocol(task.Protocol), Port: task.Port}
+		if _, exists := seen[key]; exists {
+			duplicated = append(duplicated, task)
+			continue
+		}
+		seen[key] = struct{}{}
+		unique = append(unique, task)
+	}
+	return unique, duplicated
+}
+
 func startCreateListenerProccessor(concurrent int) {
 	apiName := "CreateListener"
 	StartBatchProccessor(concurrent, apiName, true, CreateListenerChan, func(region, lbId string, tasks []*CreateListenerTask) {
+		unique, duplicated := dedupeListenerTasks(tasks)
+		for _, task := range duplicated {
+			clbLog.Info("drop duplicated port in batch create listener",
+				"lbId", lbId, "port", task.Port, "protocol", task.Protocol)
+			task.Result <- &ListenerResult{
+				Err: errors.Wrapf(ErrDuplicatePortInBatch,
+					"port %d/%s is duplicated in the same batch on clb %s", task.Port, task.Protocol, lbId),
+			}
+		}
 		groupTask := make(map[listenerKey][]*CreateListenerTask)
-		for _, task := range tasks {
+		for _, task := range unique {
 			key := listenerKey{
 				Protocol:            task.Protocol,
 				CertId:              task.CertId,

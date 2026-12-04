@@ -995,6 +995,33 @@ spec:
       dynamicVip: true # 显式指定创建域名化的 CLB
 ```
 
+## 端口重复分配与自动纠正
+
+端口占用以 `CLBPodBinding` / `CLBNodeBinding` 的 `status.portBindings` 为持久化事实源，控制器内存中的分配表只是加速索引：leader 启动时按现有绑定重建，之后每 5 分钟全量对账一次。每条分配记录都带持有者（绑定对象的 UID），因此：
+
+- 释放端口必须由持有者发起。同名 Pod 滚动更新后，旧绑定遗留的 cleanup、写入 status 失败后的回滚都不会再释放新绑定的端口；被拒绝的释放会打印 `refuse to release port owned by another holder` 日志。
+- 同一 `(CLB, 端口, 协议)` 被多个绑定同时声明时，保留创建时间最早的一方，其余绑定收到 `PortAllocationConflict` 事件，并在下一轮对账中丢弃旧记录、重新分配空闲端口。
+- 复用端口上已存在的监听器、删除监听器、解绑后端之前都会校验归属。删除只按 `status` 中记录的 `listenerId` 进行；`listenerId` 缺失时不再按端口号盲删（会打 `ListenerIdMissing` 事件），避免删掉后来者刚创建的监听器。
+- `Bound` 绑定每 10 分钟重新对账一次：`listenerId` 已失效、监听器端口/协议不符、监听器上已有其它绑定的后端、端口归属变化，都会触发重新分配并打相应事件。
+
+### 排查端口重复
+
+按 `(pool, lbId, port, protocol)` 聚合所有绑定的 `status.portBindings`，同一个键出现在两个对象上即为重复：
+
+```bash
+kubectl get clbpodbindings -A -o json | jq -r '
+  .items[] as $item
+  | $item.status.portBindings[]?
+  | [$item.metadata.namespace, $item.metadata.name, .pool, .loadbalancerId, .loadbalancerPort, .protocol, .listenerId]
+  | @tsv' | sort -k3,3 -k4,4 -k5,5 -k6,6
+```
+
+端口池 status 中的 `loadbalancerStatuses[].allocated` 是本池在该 CLB 上的分配记录数（TCP、UDP 各计 1），可与上面的聚合结果对照。
+
+### 处理方式
+
+正常情况不需要人工干预：冲突绑定会自动重新分配端口，事件和日志可以定位到具体对象。如果确认某个绑定的监听器已失效而控制器没有在 10 分钟内纠正，可查看该绑定的事件和控制器日志中的 `PortOwnershipConflict`、`OtherTargetBound`、`PortAllocationConflict` 记录；仍无法恢复时，删除对应绑定让其在下一轮重建，而不是只清理 Pod 注解——端口记录保存在绑定的 status 中，清理注解不会释放端口。
+
 ## 视频教程（更新中）
 
 以下是相关视频教程，可点击封面跳转播放，持续更新中。
