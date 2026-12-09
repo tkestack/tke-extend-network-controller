@@ -52,7 +52,7 @@ log:
 # -- Image of the controller
 image:
   # -- Image repository of the controller
-  repository: imroc/tke-extend-network-controller
+  repository: hyzhou/tke-extend-network-controller
   # -- ImagePullPolicy of the controller
   pullPolicy: IfNotPresent
   # -- Overrides the image tag whose default is the chart appVersion.

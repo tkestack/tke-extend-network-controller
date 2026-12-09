@@ -56,7 +56,7 @@ spec:
             - --leader-elect
             - --health-probe-bind-address=:8081
             - --zap-log-level=10
-          image: imroc/tke-extend-network-controller:latest
+          image: hyzhou/tke-extend-network-controller:latest
           name: controller
           envFrom:
             - secretRef:

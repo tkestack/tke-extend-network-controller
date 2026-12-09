@@ -105,7 +105,7 @@ make docker-buildx      # 多平台构建(linux/amd64, arm64, s390x, ppc64le)
 **Docker 镜像：**
 - 基础镜像: `golang:1.24` (构建阶段)
 - 运行时镜像: `gcr.io/distroless/static:nonroot`
-- 镜像仓库: `imroc/tke-extend-network-controller`
+- 镜像仓库: `hyzhou/tke-extend-network-controller`
 - 镜像标签: Git 标签(去掉 v 前缀)或最短提交哈希
 
 **部署方式：**
