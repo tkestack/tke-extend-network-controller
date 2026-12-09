@@ -51,7 +51,7 @@ gh release create vX.Y.Z --title "vX.Y.Z Release" --notes-file <从 CHANGELOG �
 2. **tag 不存在**：`git tag -l vX.Y.Z` 应为空；本地与远程都要确认（`git ls-remote --tags origin vX.Y.Z`）。重复打 tag 会失败。
 3. **Chart.yaml 当前版本**：确认 `charts/tke-extend-network-controller/Chart.yaml` 的 `version`/`appVersion` 仍是上一版本，`make release` 会把它改成新版本。
 4. **gh 已登录且有 repo scope**：`gh auth status`。本仓库 remote 是 `tkestack/tke-extend-network-controller`（org 仓库），确认 gh 能访问。
-5. **docker buildx 可用且 dockerhub 已登录**：`docker buildx version` + 检查 `~/.docker/config.json` 含 `https://index.docker.io/v1/`。镜像推送到 `imroc/tke-extend-network-controller`，需要 dockerhub 推送凭证。
+5. **docker buildx 可用且 dockerhub 已登录**：`docker buildx version` + 检查 `~/.docker/config.json` 含 `https://index.docker.io/v1/`。镜像推送到 `hyzhou/tke-extend-network-controller`，需要 dockerhub 推送凭证。
 
 任一不满足则停下，向用户报告缺什么、该如何补救（如 `gh auth login`、`docker login`），不要自行尝试登录。
 
@@ -79,7 +79,7 @@ make release VERSION=x.y.z   # 注意：无 v 前缀
 2. `sed` 更新 `Chart.yaml` 的 `version` 和 `appVersion`
 3. `git add Chart.yaml` + `git commit -m "release vX.Y.Z"`（含你 stage 的 CHANGELOG）
 4. `git tag vX.Y.Z`
-5. 调 `make docker-buildx`：构建 `linux/arm64,linux/amd64,linux/s390x,linux/ppc64le` 4 架构并 `--push` 到 `imroc/tke-extend-network-controller:X.Y.Z`
+5. 调 `make docker-buildx`：构建 `linux/arm64,linux/amd64,linux/s390x,linux/ppc64le` 4 架构并 `--push` 到 `hyzhou/tke-extend-network-controller:X.Y.Z`
 
 ### 后台运行 buildx
 
@@ -95,7 +95,7 @@ make release VERSION=x.y.z   # 注意：无 v 前缀
 
 成功标志（输出尾部）：
 
-- `pushing manifest for docker.io/imroc/tke-extend-network-controller:X.Y.Z@sha256:...`
+- `pushing manifest for docker.io/hyzhou/tke-extend-network-controller:X.Y.Z@sha256:...`
 - `>> Released vX.Y.Z. Remember to push: git push && git push origin vX.Y.Z`
 - `docker buildx rm` 清理 builder、`rm Dockerfile.cross`、工作区恢复干净
 

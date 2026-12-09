@@ -1,5 +1,12 @@
 # 版本说明
 
+## v2.7.0 (2026-12-09)
+
+- 修复：批量更新 Pod 时端口重复分配与冲突不自愈。端口分配记录新增持有者 UID 校验，阻止滚动更新后过期 cleanup 或 status 回滚误释放他人端口；分配失败时事务性释放已分配端口；`EnsureLbIds` 移出 LB 时保留历史占用，避免重新加入后遗忘占用；按需查询跨池 CLB 占用，避免多池共享 CLB 重复分配同一端口；Leader 启动时基于 CPB/CNB `status.portBindings` 重建内存分配表并每 5 分钟全量对账，冲突时保留最早绑定并对其余绑定触发重分配；监听器复用、删除及解绑前校验归属，删除仅按 `status.listenerId` 执行，预创建模式仅解绑本代后端 target；批量 `CreateListener` 按 L4 物理端口前置去重，避免单条重复拖垮整批；`Bound` 状态每 10 分钟周期漂移自愈（冲突冷却 1 分钟），修复 `TCPUDP` / 多池部分冲突丢弃后跳过重分配的问题。
+- 修复：删除端口池时误删池外监听器及删池后控制器 panic。清理已有 CLB 监听器时同时校验名称为 `TKE-LISTENER` 且端口完整落在池范围内（未设 `endPort` 时上界取 65535），跨界端口段保留并记录事件；端口池已删除/删除中/分配器未就绪分别处理，删除端口池时按池排空在途操作并保护解绑流程，避免空指针导致进程退出。
+- 变更：Webhook 允许同时配置 `spec.listenerQuota` 与 `spec.endPort`（仍保持 `listenerQuota` 与 `autoCreate.enabled=true` 互斥）。
+- 变更：开源镜像默认仓库由 `imroc/tke-extend-network-controller` 切换为 `hyzhou/tke-extend-network-controller`。
+
 ## v2.6.0 (2026-08-31)
 
 - 变更：新增 `environment` 配置，仅支持 `prod` 与 `test`，默认 `prod`，替代已移除的 `cloudAPI.endpointSuffix`；测试环境无需再通过域名后缀间接表达。

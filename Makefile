@@ -1,5 +1,5 @@
 # Image URL to use all building/pushing image targets
-IMG_REPO ?= imroc/tke-extend-network-controller
+IMG_REPO ?= hyzhou/tke-extend-network-controller
 
 # Get current git tag, remove 'v' prefix if exists, fallback to commit hash if no tag
 IMG_TAG := $(shell git describe --tags --exact-match 2>/dev/null | sed 's/^v//')
