@@ -134,6 +134,8 @@ func TestCheckPortPoolsReady(t *testing.T) {
 		{"CR Pending 且未入分配器 → 不可分配（不误判为分配器未就绪）", []client.Object{pending}, false, lifecycleNotAllocatable},
 		{"CR Active 且分配器已就绪 → 允许", []client.Object{newActivePool(poolName)}, true, lifecycleOK},
 	}
+	portpool.Allocator.SetReady(true)
+	t.Cleanup(func() { portpool.Allocator.SetReady(false) })
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			portpool.Allocator.RemovePool(poolName)
@@ -200,6 +202,7 @@ func TestCheckPortPoolReadyNonNotFoundAPIError(t *testing.T) {
 func TestCheckPortPoolsReadyIncludesStatusRecords(t *testing.T) {
 	const livePool = "aaa-live-pool"
 	const gonePool = "zzz-gone-pool"
+	portpool.Allocator.SetReady(true)
 	portpool.Allocator.RemovePool(livePool)
 	portpool.Allocator.RemovePool(gonePool)
 	portpool.Allocator.EnsurePool(newActivePool(livePool))
@@ -247,6 +250,8 @@ func TestEnsureListenerKeepsBindingWhenPoolMissing(t *testing.T) {
 		{"Bound + 池删除中 → ErrPortPoolNotAllocatable", []client.Object{deleting}, networkingv1alpha1.CLBBindingStateBound, lifecycleNotAllocatable},
 		{"Bound + 池 CR 有效但缓存未就绪 → ErrPortPoolAllocatorNotReady", []client.Object{newActivePool(poolName)}, networkingv1alpha1.CLBBindingStateBound, lifecycleAllocatorNotReady},
 	}
+	portpool.Allocator.SetReady(true)
+	t.Cleanup(func() { portpool.Allocator.SetReady(false) })
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			portpool.Allocator.RemovePool(poolName)
@@ -354,6 +359,8 @@ func TestSyncPortPoolLifecycle(t *testing.T) {
 			wantRequeue: time.Second,
 		},
 	}
+	portpool.Allocator.SetReady(true)
+	t.Cleanup(func() { portpool.Allocator.SetReady(false) })
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			portpool.Allocator.RemovePool(poolName)

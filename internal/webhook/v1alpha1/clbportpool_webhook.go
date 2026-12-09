@@ -123,7 +123,7 @@ func (v *CLBPortPoolCustomValidator) validate(pool *networkingv1alpha1.CLBPortPo
 		)
 	}
 
-	// 如果定义了 endPort，要确保 endPort 大于 startPort，且不能与 listenerQuota 同时定义
+	// 如果定义了 endPort，要确保 endPort 大于 startPort（允许与 listenerQuota 同时配置，以同时控制端口范围和监听器配额）
 	if pool.Spec.EndPort != nil {
 		if *pool.Spec.EndPort <= pool.Spec.StartPort {
 			allErrs = append(
@@ -131,15 +131,6 @@ func (v *CLBPortPoolCustomValidator) validate(pool *networkingv1alpha1.CLBPortPo
 				field.Invalid(
 					field.NewPath("spec").Child("endPort"), *pool.Spec.EndPort,
 					"endPort should be greater than startPort",
-				),
-			)
-		}
-		if pool.Spec.ListenerQuota != nil {
-			allErrs = append(
-				allErrs,
-				field.Invalid(
-					field.NewPath("spec").Child("endPort"), *pool.Spec.EndPort,
-					"endPort and listenerQuota cannot be specifed at the same time",
 				),
 			)
 		}

@@ -39,13 +39,13 @@ func (pp PortPools) Names() string {
 // 从所有端口池中都分配出指定端口，不同端口池可分配不同端口
 func (pp PortPools) allocatePortAcrossPools(
 	ctx context.Context,
-	startPort, endPort, quota, segmentLength uint16, protocol string,
+	startPort, endPort, quota, segmentLength uint16, protocol string, holder Holder, portTaken portTakenFunc,
 ) PortAllocations {
 	log.FromContext(ctx).V(5).Info("allocatePortAcrossPools", "pools", pp.Names(), "startPort", startPort, "endPort", endPort, "segmentLength", segmentLength)
 	var allocatedPorts PortAllocations
 	for _, pool := range pp { // 遍历所有端口池（由于不需要保证所有端口池的端口号相同，因此外层循环直接遍历端口池）
 		// 尝试分配端口
-		result, quotaExceeded := pool.AllocatePortFromRange(ctx, startPort, endPort, quota, segmentLength, protocol)
+		result, quotaExceeded := pool.AllocatePortFromRange(ctx, startPort, endPort, quota, segmentLength, protocol, holder, portTaken)
 		if quotaExceeded { // 超配额，不可能分配成功，不再继续尝试
 			allocatedPorts.Release()
 			return nil
@@ -65,7 +65,7 @@ func (pp PortPools) allocatePortAcrossPools(
 // 从所有端口池中都分配出指定端口，不同端口池必须分配相同端口
 func (pp PortPools) allocateSamePortAcrossPools(
 	ctx context.Context,
-	startPort, endPort, quota, segmentLength uint16, protocol string,
+	startPort, endPort, quota, segmentLength uint16, protocol string, holder Holder, portTaken portTakenFunc,
 ) PortAllocations {
 	log.FromContext(ctx).V(5).Info("allocateSamePortAcrossPools", "pools", pp.Names(), "startPort", startPort, "endPort", endPort, "segmentLength", segmentLength)
 LOOP_PORT:
@@ -76,7 +76,7 @@ LOOP_PORT:
 		}
 		var allocatedPorts PortAllocations
 		for _, pool := range pp { // 在所有端口池中查找可用端口，TCP 和 UDP 端口号相同且都未被分配，则分配此端口号
-			results, quotaExceeded := pool.AllocatePort(ctx, int64(quota), port, endPort, protocol)
+			results, quotaExceeded := pool.AllocatePort(ctx, int64(quota), port, endPort, protocol, holder, portTaken)
 			if quotaExceeded {
 				allocatedPorts.Release()
 				return nil
@@ -148,7 +148,7 @@ func checkPortPoolAllocatable(cpp *networkingv1alpha1.CLBPortPool, err error, po
 }
 
 // 从一个或多个端口池中分配一个指定协议的端口，分配成功返回端口号，失败返回错误
-func (pp PortPools) AllocatePort(ctx context.Context, protocol string, useSamePortAcrossPools bool) (ports PortAllocations, err error) {
+func (pp PortPools) AllocatePort(ctx context.Context, protocol string, useSamePortAcrossPools bool, holder Holder, portTaken portTakenFunc) (ports PortAllocations, err error) {
 	startPort := uint16(0)
 	endPort := uint16(65535)
 	segmentLength := uint16(0)
@@ -197,9 +197,9 @@ func (pp PortPools) AllocatePort(ctx context.Context, protocol string, useSamePo
 	}
 
 	if useSamePortAcrossPools {
-		ports = pp.allocateSamePortAcrossPools(ctx, startPort, endPort, quota, segmentLength, protocol)
+		ports = pp.allocateSamePortAcrossPools(ctx, startPort, endPort, quota, segmentLength, protocol, holder, portTaken)
 	} else {
-		ports = pp.allocatePortAcrossPools(ctx, startPort, endPort, quota, segmentLength, protocol)
+		ports = pp.allocatePortAcrossPools(ctx, startPort, endPort, quota, segmentLength, protocol, holder, portTaken)
 	}
 	return ports, nil
 }
