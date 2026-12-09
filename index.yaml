@@ -2,6 +2,19 @@ apiVersion: v1
 entries:
   tke-extend-network-controller:
   - apiVersion: v2
+    appVersion: 2.7.0
+    created: "2026-12-09T08:25:49.50064613Z"
+    description: A Network Controller for TKE
+    digest: 4a3d32209a14e382238381bc2dd1e830255f2f86a66d9854fd7bcc74514eb5bb
+    home: https://github.com/tkestack/tke-extend-network-controller
+    icon: https://cloudcache.tencent-cloud.com/qcloud/ui/static/Industry_tke/b76ab4be-8275-4f41-8438-764267b3af73.png
+    kubeVersion: '>= 1.26.0-0'
+    name: tke-extend-network-controller
+    type: application
+    urls:
+    - https://github.com/tkestack/tke-extend-network-controller/releases/download/tke-extend-network-controller-2.7.0/tke-extend-network-controller-2.7.0.tgz
+    version: 2.7.0
+  - apiVersion: v2
     appVersion: 2.6.0
     created: "2026-08-31T03:52:23.309360312Z"
     description: A Network Controller for TKE
@@ -719,4 +732,4 @@ entries:
     urls:
     - https://github.com/imroc/tke-extend-network-controller/releases/download/tke-extend-network-controller-0.1.1/tke-extend-network-controller-0.1.1.tgz
     version: 0.1.1
-generated: "2026-08-31T03:52:23.309626896Z"
+generated: "2026-12-09T08:25:49.50092349Z"
