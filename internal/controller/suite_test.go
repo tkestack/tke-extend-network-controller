@@ -56,7 +56,11 @@ var _ = BeforeSuite(func() {
 
 	By("bootstrapping test environment")
 	testEnv = &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		CRDDirectoryPaths: []string{
+			filepath.Join("..", "..", "config", "crd", "bases"),
+			// 外部 CRD（OKG GameServerSet v1.2.0），用于回归测试 finalizer 写回不丢字段
+			filepath.Join("testdata", "crd"),
+		},
 		ErrorIfCRDPathMissing: true,
 
 		// Use KUBEBUILDER_ASSETS provided by `make test` instead of hardcoding an
