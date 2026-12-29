@@ -51,10 +51,10 @@ func ReconcileWithFinalizer[T client.Object](ctx context.Context, req ctrl.Reque
 		if obj.GetDeletionTimestamp().IsZero() { // 没有删除
 			// 确保 finalizer 存在，阻塞资源删除
 			if !controllerutil.ContainsFinalizer(obj, constant.Finalizer) {
-				if controllerutil.AddFinalizer(obj, constant.Finalizer) {
-					if err := apiClient.Update(ctx, obj); err != nil {
-						return ctrl.Result{}, errors.WithStack(err)
-					}
+				if err := patchFinalizer(ctx, apiClient, obj, func(o client.Object) bool {
+					return controllerutil.AddFinalizer(o, constant.Finalizer)
+				}); err != nil {
+					return ctrl.Result{}, errors.WithStack(err)
 				}
 			}
 			// 执行同步函数
@@ -77,13 +77,13 @@ func ReconcileWithFinalizer[T client.Object](ctx context.Context, req ctrl.Reque
 				return result, nil
 			}
 			// 移除 finalizer，让资源最终被删除
-			if controllerutil.RemoveFinalizer(obj, constant.Finalizer) {
-				if err = apiClient.Update(ctx, obj); err != nil {
-					if apierrors.IsNotFound(err) { // 资源已被删除，无需更新
-						return result, nil
-					}
-					return result, errors.WithStack(err)
+			if err = patchFinalizer(ctx, apiClient, obj, func(o client.Object) bool {
+				return controllerutil.RemoveFinalizer(o, constant.Finalizer)
+			}); err != nil {
+				if apierrors.IsNotFound(err) { // 资源已被删除，无需更新
+					return result, nil
 				}
+				return result, errors.WithStack(err)
 			}
 			return result, nil
 		}
@@ -92,6 +92,25 @@ func ReconcileWithFinalizer[T client.Object](ctx context.Context, req ctrl.Reque
 		return result, errors.WithStack(err)
 	}
 	return result, nil
+}
+
+// patchFinalizer 通过 merge patch 只修改 metadata.finalizers，而不是 Update 整个对象。
+//
+// ReconcileWithFinalizer 也用于外部 CRD（如 OKG 的 GameServerSet），这些对象在本项目里
+// 是以编译期依赖的 Go 结构体反序列化的。若外部 CRD 新增了字段（如 OKG v1.2.0 的
+// spec.updateStrategy.rollingUpdate.completionPolicy），而依赖版本的结构体中没有该字段，
+// Update 会用缺字段的对象整体覆盖服务端对象，导致用户设置的新字段被静默抹掉。
+// Patch 只发送 finalizers 的差异，服务端其它字段保持不变；带乐观锁以保留原 Update 的
+// 冲突语义（冲突时由 Reconcile 统一 requeue）。
+func patchFinalizer(ctx context.Context, apiClient client.Client, obj client.Object, mutate func(client.Object) bool) error {
+	base, ok := obj.DeepCopyObject().(client.Object)
+	if !ok {
+		return errors.Errorf("failed to deep copy %T", obj)
+	}
+	if !mutate(obj) {
+		return nil
+	}
+	return apiClient.Patch(ctx, obj, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
 func ReconcilePodWithFinalizer[T client.Object](ctx context.Context, req ctrl.Request, apiClient client.Client, obj T, syncFunc func(ctx context.Context, obj T) (ctrl.Result, error), cleanFunc func(ctx context.Context, obj T) (ctrl.Result, error)) (ctrl.Result, error) {

@@ -1,5 +1,9 @@
 # 版本说明
 
+## v2.7.1 (发布时间待定)
+
+- 修复：控制器为 OKG `GameServerSet` 添加/移除 finalizer 时会抹掉新版 OKG 字段。此前通过 `Update` 整体写回对象，而对象是按依赖的旧版 kruise-game 结构体反序列化的，结构体中不存在的字段（如 OKG v1.2.0 的 `spec.updateStrategy.rollingUpdate.completionPolicy`）会被静默删除，表现为 `last-applied-configuration` 中有该字段但 `spec` 中没有。现改为带乐观锁的 merge patch，仅修改 `metadata.finalizers`。
+
 ## v2.7.0 (2026-12-09)
 
 - 修复：批量更新 Pod 时端口重复分配与冲突不自愈。端口分配记录新增持有者 UID 校验，阻止滚动更新后过期 cleanup 或 status 回滚误释放他人端口；分配失败时事务性释放已分配端口；`EnsureLbIds` 移出 LB 时保留历史占用，避免重新加入后遗忘占用；按需查询跨池 CLB 占用，避免多池共享 CLB 重复分配同一端口；Leader 启动时基于 CPB/CNB `status.portBindings` 重建内存分配表并每 5 分钟全量对账，冲突时保留最早绑定并对其余绑定触发重分配；监听器复用、删除及解绑前校验归属，删除仅按 `status.listenerId` 执行，预创建模式仅解绑本代后端 target；批量 `CreateListener` 按 L4 物理端口前置去重，避免单条重复拖垮整批；`Bound` 状态每 10 分钟周期漂移自愈（冲突冷却 1 分钟），修复 `TCPUDP` / 多池部分冲突丢弃后跳过重分配的问题。
