@@ -1,6 +1,6 @@
 # 版本说明
 
-## v2.7.1 (发布时间待定)
+## v2.7.1 (2026-12-30)
 
 - 修复：控制器为 OKG `GameServerSet` 添加/移除 finalizer 时会抹掉新版 OKG 字段。此前通过 `Update` 整体写回对象，而对象是按依赖的旧版 kruise-game 结构体反序列化的，结构体中不存在的字段（如 OKG v1.2.0 的 `spec.updateStrategy.rollingUpdate.completionPolicy`）会被静默删除，表现为 `last-applied-configuration` 中有该字段但 `spec` 中没有。现改为带乐观锁的 merge patch，仅修改 `metadata.finalizers`。
 
